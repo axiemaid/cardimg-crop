@@ -244,6 +244,7 @@ function HTML() {
   #drop { border: 2px dashed #444; border-radius: 8px; padding: 50px; text-align: center; color: #666; cursor: pointer; transition: border-color 0.2s; }
   #drop:hover { border-color: #2a7; color: #2a7; }
   #drop.drag { border-color: #0cf; color: #0cf; }
+  #drop.hidden { display: none; }
   #drop input { display: none; }
 
   #editor { display: none; }
@@ -404,6 +405,7 @@ function loadFile(file) {
 function showEditor() {
   editor.classList.add('active');
   resultDiv.classList.remove('active');
+  document.getElementById('drop').classList.add('hidden');
   statusEl.textContent = '';
   statusEl.className = 'status';
   positionBox();
@@ -588,10 +590,12 @@ async function doCrop() {
 
 function cancel() {
   editor.classList.remove('active');
+  document.getElementById('drop').classList.remove('hidden');
 }
 
 function nextImage() {
   resultDiv.classList.remove('active');
+  document.getElementById('drop').classList.remove('hidden');
   document.getElementById('file').click();
 }
 
