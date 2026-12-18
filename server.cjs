@@ -972,9 +972,10 @@ window.addEventListener('keydown', function(e) {
   if (paintControls.style.display !== 'block') return;
   if (e.target.tagName === 'INPUT') return;
   if (e.code === 'Space' || e.key === ' ') {
-    if (!spaceDown) {
+  if (!spaceDown) {
       spaceDown = true;
       paintViewport.style.cursor = 'grab';
+      paintCanvas.style.cursor = 'grab';
     }
     e.preventDefault();
     e.stopPropagation();
@@ -987,6 +988,7 @@ window.addEventListener('keyup', function(e) {
     spaceDown = false;
     isPanning = false;
     paintViewport.style.cursor = '';
+    paintCanvas.style.cursor = 'crosshair';
     e.preventDefault();
     e.stopPropagation();
   }
@@ -1000,6 +1002,7 @@ paintViewport.addEventListener('mousedown', function(e) {
   e.stopPropagation();
   isPanning = true;
   paintViewport.style.cursor = 'grabbing';
+  paintCanvas.style.cursor = 'grabbing';
   panStartClientX = e.clientX;
   panStartClientY = e.clientY;
   panStartX = panOffsetX;
@@ -1020,6 +1023,7 @@ document.addEventListener('mouseup', function() {
   if (isPanning) {
     isPanning = false;
     paintViewport.style.cursor = spaceDown ? 'grab' : '';
+    paintCanvas.style.cursor = spaceDown ? 'grab' : 'crosshair';
   }
 });
 
