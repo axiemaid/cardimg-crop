@@ -309,8 +309,8 @@ function HTML() {
       <input type="number" id="ch" value="4250" min="50" style="width:70px">
       <button class="btn btn-no" onclick="applySize()">Apply</button>
       <span class="lbl" style="margin-left:12px">Zoom:</span>
-      <input type="range" id="zoom" min="10" max="100" value="40" style="flex:0; width:120px">
-      <span id="zoomval" class="lbl">40%</span>
+      <input type="range" id="zoom" min="10" max="100" value="15" style="flex:0; width:120px">
+      <span id="zoomval" class="lbl">15%</span>
       <span class="info" id="posinfo"></span>
     </div>
     <div id="stage-wrap">
@@ -359,7 +359,7 @@ var statusEl = document.getElementById('status');
 var cropBtn = document.getElementById('cropBtn');
 
 var natW = 0, natH = 0;
-var zoomPct = 40;
+var zoomPct = 15;
 var dispW = 0, dispH = 0;
 var boxNatX = 0, boxNatY = 0;
 
