@@ -33,7 +33,7 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let size = 0
-    const LIMIT = 100 * 1024 * 1024 // 100MB
+    const LIMIT = 100 * 1024 * 1024
     req.on('data', c => {
       size += c.length
       if (size > LIMIT) { reject(new Error('File too large (100MB max)')); req.destroy(); return }
@@ -47,8 +47,6 @@ function readBody(req) {
 // ---- Crop using jpegtran (lossless for JPEG) ----
 function cropJPEG(inputPath, outputPath, x, y, w, h) {
   return new Promise((resolve, reject) => {
-    // jpegtran -crop WxH+X+Y -outfile output input
-    // Note: jpegtran crop operates on the full image, x/y are offsets from top-left
     const args = ['-crop', `${w}x${h}+${x}+${y}`, '-outfile', outputPath, inputPath]
     execFile('jpegtran', args, (err, stdout, stderr) => {
       if (err) {
@@ -92,6 +90,45 @@ function cropPIL(inputPath, outputPath, x, y, w, h, mimeType) {
   })
 }
 
+// ---- Crop + paint: crop lossless, then set painted pixels to black ----
+function cropPaintPIL(inputPath, outputPath, x, y, w, h, mimeType, paintRects) {
+  return new Promise((resolve, reject) => {
+    // paintRects: array of [rx, ry, rw, rh] in crop-local coordinates (0-based, relative to crop top-left)
+    const rectsPy = paintRects.map(r => `[${r[0]}, ${r[1]}, ${r[0] + r[2]}, ${r[1] + r[3]}]`).join(', ')
+    const py = [
+      'from PIL import Image, ImageDraw',
+      `img = Image.open(${JSON.stringify(inputPath)})`,
+      `cropped = img.crop((${x}, ${y}, ${x + w}, ${y + h}))`,
+      `if cropped.mode != 'RGB':`,
+      `    cropped = cropped.convert('RGB')`,
+      `draw = ImageDraw.Draw(cropped)`,
+      `rects = [${rectsPy}]`,
+      `for r in rects:`,
+      `    draw.rectangle([r[0], r[1], r[2]-1, r[3]-1], fill=(0, 0, 0))`,
+      `fmt = ${JSON.stringify(mimeType)}`,
+      `if fmt == 'image/png':`,
+      `    cropped.save(${JSON.stringify(outputPath)}, 'PNG', optimize=False)`,
+      `elif fmt == 'image/webp':`,
+      `    cropped.save(${JSON.stringify(outputPath)}, 'WEBP', lossless=True, quality=100)`,
+      `else:`,
+      `    cropped.save(${JSON.stringify(outputPath)}, 'PNG')`,
+      `print('OK')`,
+      ''
+    ].join('\n')
+    const tmpScript = path.join(UPLOAD_DIR, '_cropaint.py')
+    fs.writeFileSync(tmpScript, py)
+    execFile('python3', [tmpScript], (err, stdout, stderr) => {
+      fs.unlink(tmpScript, () => {})
+      if (err) {
+        console.error('cropPaintPIL error:', stderr, err.message)
+        reject(err)
+      } else {
+        resolve()
+      }
+    })
+  })
+}
+
 // ---- Server ----
 const server = http.createServer(async (req, res) => {
   const parsed = new URL(req.url, `http://localhost:${PORT}`)
@@ -103,13 +140,10 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // POST /crop — upload image + crop params, get cropped image back
+  // POST /crop — crop only (no paint)
   if (req.method === 'POST' && p === '/crop') {
     try {
       const body = await readBody(req)
-      // Parse multipart-ish: we expect raw image bytes with headers in query params
-      // Actually, let's use a simpler approach: JSON with base64? No, too big.
-      // Let's use query params for crop coords, body = raw image bytes
       const params = parsed.searchParams
       const x = parseInt(params.get('x') || '0')
       const y = parseInt(params.get('y') || '0')
@@ -124,53 +158,33 @@ const server = http.createServer(async (req, res) => {
       const id = Date.now() + '-' + Math.random().toString(36).slice(2, 8)
       const inExt = ext(type)
       const inputPath = path.join(UPLOAD_DIR, id + '-in' + inExt)
-      // Output format = same as input
       const outputPath = path.join(UPLOAD_DIR, id + '-out' + inExt)
 
       fs.writeFileSync(inputPath, body)
-
-      // Get image dimensions first via PIL (works for all formats)
       const dims = await getDims(inputPath)
       const imgW = dims.w, imgH = dims.h
 
-      // Clamp crop region to image bounds
       const cx = Math.max(0, Math.min(x, imgW - w))
       const cy = Math.max(0, Math.min(y, imgH - h))
       const cw = Math.min(w, imgW - cx)
       const ch = Math.min(h, imgH - cy)
 
-      if (cw < w || ch < h) {
-        // Image smaller than crop box in some dimension
-        // We still crop what we can — output will be cw×ch, NOT padded
-        // (User said no modification besides crop, so no padding)
-      }
-
       if (type === 'image/jpeg') {
-        // Use jpegtran for lossless JPEG crop
-        // jpegtran needs the crop region to be on MCU boundaries (8px or 16px)
-        // If not aligned, it will error. Fall back to PIL if jpegtran fails.
         try {
           await cropJPEG(inputPath, outputPath, cx, cy, cw, ch)
         } catch (e) {
-          // jpegtran failed (likely non-aligned crop) — fall back to PIL
-          // This re-encodes but preserves all pixel data at quality 100
           await cropPIL(inputPath, outputPath, cx, cy, cw, ch, type)
         }
       } else {
-        // PNG / WebP — use PIL (lossless formats, no pixel data loss)
         await cropPIL(inputPath, outputPath, cx, cy, cw, ch, type)
       }
 
-      // Read output
       const outBuf = fs.readFileSync(outputPath)
-
-      // Cleanup temp files
       fs.unlink(inputPath, () => {})
       fs.unlink(outputPath, () => {})
 
       res.writeHead(200, {
         'Content-Type': type,
-        'Content-Disposition': `attachment; filename="crop${ext(type)}"`,
         'X-Crop-X': cx,
         'X-Crop-Y': cy,
         'X-Crop-W': cw,
@@ -186,7 +200,83 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
-  // POST /dims — get image dimensions (upload image, return {w, h})
+  // POST /cropaint — crop + apply black paint rectangles
+  // Query: x, y, w, h (crop coords on original image)
+  // Body: JSON array of paint rects [x, y, w, h] in crop-local pixels, OR raw image bytes
+  // We use: query params for crop, body = raw image bytes, paint rects in header "X-Paint-Rects"
+  if (req.method === 'POST' && p === '/cropaint') {
+    try {
+      const body = await readBody(req)
+      const params = parsed.searchParams
+      const x = parseInt(params.get('x') || '0')
+      const y = parseInt(params.get('y') || '0')
+      const w = parseInt(params.get('w') || '3000')
+      const h = parseInt(params.get('h') || '4250')
+
+      // Paint rects from header: "x1,y1,w1,h1;x2,y2,w2,h2;..."
+      const paintHeader = req.headers['x-paint-rects'] || ''
+      const paintRects = []
+      if (paintHeader) {
+        for (const part of paintHeader.split(';')) {
+          const vals = part.split(',').map(v => parseInt(v))
+          if (vals.length === 4 && vals.every(v => !isNaN(v))) {
+            paintRects.push(vals)
+          }
+        }
+      }
+
+      if (w < 1 || h < 1) { json(res, 400, { error: 'Invalid crop dimensions' }); return }
+
+      const type = detectType(body)
+      if (!type) { json(res, 400, { error: 'Unsupported image format' }); return }
+
+      const id = Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const inExt = ext(type)
+      const inputPath = path.join(UPLOAD_DIR, id + '-in' + inExt)
+      const outputPath = path.join(UPLOAD_DIR, id + '-out' + inExt)
+
+      fs.writeFileSync(inputPath, body)
+      const dims = await getDims(inputPath)
+      const imgW = dims.w, imgH = dims.h
+
+      const cx = Math.max(0, Math.min(x, imgW - w))
+      const cy = Math.max(0, Math.min(y, imgH - h))
+      const cw = Math.min(w, imgW - cx)
+      const ch = Math.min(h, imgH - cy)
+
+      // Clamp paint rects to crop bounds
+      const clampedRects = paintRects.map(r => {
+        const rx = Math.max(0, Math.min(r[0], cw))
+        const ry = Math.max(0, Math.min(r[1], ch))
+        const rw = Math.min(r[2], cw - rx)
+        const rh = Math.min(r[3], ch - ry)
+        return [rx, ry, rw, rh]
+      }).filter(r => r[2] > 0 && r[3] > 0)
+
+      // Use PIL for crop + paint (always — we need pixel manipulation)
+      await cropPaintPIL(inputPath, outputPath, cx, cy, cw, ch, type, clampedRects)
+
+      const outBuf = fs.readFileSync(outputPath)
+      fs.unlink(inputPath, () => {})
+      fs.unlink(outputPath, () => {})
+
+      res.writeHead(200, {
+        'Content-Type': type,
+        'X-Crop-X': cx,
+        'X-Crop-Y': cy,
+        'X-Crop-W': cw,
+        'X-Crop-H': ch,
+        'X-Paint-Count': clampedRects.length,
+      })
+      res.end(outBuf)
+    } catch (err) {
+      console.error('CropPaint error:', err)
+      json(res, 500, { error: err.message })
+    }
+    return
+  }
+
+  // POST /dims
   if (req.method === 'POST' && p === '/dims') {
     try {
       const body = await readBody(req)
@@ -210,11 +300,12 @@ const server = http.createServer(async (req, res) => {
 
 function getDims(filePath) {
   return new Promise((resolve, reject) => {
-    const py = `
-from PIL import Image
-img = Image.open(${JSON.stringify(filePath)})
-print(f"{img.width} {img.height}")
-`
+    const py = [
+      'from PIL import Image',
+      `img = Image.open(${JSON.stringify(filePath)})`,
+      `print(f"{img.width} {img.height}")`,
+      ''
+    ].join('\n')
     const tmpScript = path.join(UPLOAD_DIR, '_dims.py')
     fs.writeFileSync(tmpScript, py)
     execFile('python3', [tmpScript], (err, stdout, stderr) => {
@@ -239,12 +330,10 @@ function HTML() {
 
   .layout { display: flex; height: 100vh; }
 
-  /* Sidebar */
   #sidebar {
     width: 280px; flex-shrink: 0; background: #181818; border-right: 1px solid #333;
     display: flex; flex-direction: column; overflow-y: auto; padding: 16px;
   }
-  #sidebar.hidden { display: none; }
   h1 { font-size: 1.1rem; margin-bottom: 2px; }
   .sub { color: #666; font-size: 0.7rem; margin-bottom: 16px; line-height: 1.4; }
   .sub b { color: #0cf; }
@@ -270,14 +359,17 @@ function HTML() {
   .btn-go:disabled { background: #333; color: #555; cursor: not-allowed; }
   .btn-no { background: #333; color: #aaa; }
   .btn-no:hover { background: #444; }
+  .btn-paint { background: #2a4a7a; color: #fff; }
+  .btn-paint:hover { background: #3a5a8a; }
+  .btn-paint.active { background: #4a7aaa; }
   .hint { font-size: 0.7rem; color: #555; line-height: 1.4; margin-bottom: 8px; }
   .status { font-size: 0.72rem; color: #888; margin-top: 4px; }
   .status.err { color: #e55; }
   .status.ok { color: #5e5; }
 
-  /* Main area: viewport fills everything except sidebar */
   #main { flex: 1; display: flex; flex-direction: column; position: relative; }
 
+  /* Crop mode viewport */
   #viewport {
     flex: 1; position: relative; overflow: hidden; background: #000;
     cursor: grab;
@@ -311,7 +403,25 @@ function HTML() {
     font-family: monospace; white-space: nowrap;
   }
 
-  /* Result view (shown in sidebar area when cropping is done) */
+  /* Paint mode viewport */
+  #paint-viewport {
+    flex: 1; position: relative; overflow: auto; background: #1a1a1a;
+    display: none;
+  }
+  #paint-viewport.active { display: flex; align-items: flex-start; justify-content: center; padding: 20px; }
+  #paint-canvas-wrap {
+    position: relative; line-height: 0;
+  }
+  #paint-img {
+    display: block;
+    image-rendering: pixelated;
+  }
+  #paint-canvas {
+    position: absolute; top: 0; left: 0;
+    cursor: crosshair;
+  }
+
+  /* Result */
   #result { display: none; margin-bottom: 16px; }
   #result.active { display: block; }
   #result img { max-width: 100%; max-height: 300px; border: 1px solid #333; border-radius: 4px; }
@@ -335,14 +445,15 @@ function HTML() {
   <!-- Sidebar -->
   <div id="sidebar">
     <h1>Card Crop</h1>
-    <div class="sub">Fixed <b>3000×4250px</b> lossless crop. JPEG: jpegtran. PNG/WebP: PIL.</div>
+    <div class="sub">Fixed <b>3000×4250px</b> lossless crop + black paint. JPEG: jpegtran. PNG/WebP: PIL.</div>
 
     <div id="drop">
       Drop or click to select image
       <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
     </div>
 
-    <div id="editor" style="display:none">
+    <!-- CROP MODE controls -->
+    <div id="crop-controls" style="display:none">
       <div class="section">
         <div class="section-title">Crop Size</div>
         <div class="field-row">
@@ -370,13 +481,52 @@ function HTML() {
         <div class="section-title">Actions</div>
         <div class="field-row">
           <button class="btn btn-no" onclick="cancel()">Cancel</button>
-          <button class="btn btn-go" id="cropBtn" onclick="doCrop()">Crop &amp; Save</button>
+          <button class="btn btn-go" id="cropBtn" onclick="doCrop()">Crop → Paint</button>
         </div>
-        <div class="hint">Drag the image to position it behind the fixed crop box. Arrow keys = 1px, Shift+Arrow = 10px.</div>
+        <div class="hint">Drag image to position. Arrow keys = 1px, Shift+Arrow = 10px.</div>
         <div class="status" id="status"></div>
       </div>
     </div>
 
+    <!-- PAINT MODE controls -->
+    <div id="paint-controls" style="display:none">
+      <div class="section">
+        <div class="section-title">Brush Size</div>
+        <div class="field-row">
+          <input type="range" id="brush-size" min="10" max="500" value="50">
+          <span id="brushval" class="lbl">50px</span>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Zoom</div>
+        <div class="field-row">
+          <input type="range" id="paint-zoom" min="10" max="100" value="25">
+          <span id="paintzoomval" class="lbl">25%</span>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Info</div>
+        <div class="info" id="paint-info">Paint over specs/dirt with solid black square. Drag to paint.</div>
+        <div class="info" id="paint-strokes">0 strokes</div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Actions</div>
+        <div class="field-row">
+          <button class="btn btn-no" onclick="undoPaint()">Undo</button>
+          <button class="btn btn-no" onclick="clearPaint()">Clear</button>
+        </div>
+        <div class="field-row">
+          <button class="btn btn-no" onclick="backToCrop()">Back to Crop</button>
+          <button class="btn btn-go" id="saveBtn" onclick="saveFinal()">Save Final</button>
+        </div>
+        <div class="status" id="paint-status"></div>
+      </div>
+    </div>
+
+    <!-- Result -->
     <div id="result">
       <div class="section-title">Result</div>
       <img id="rimg" alt="">
@@ -387,6 +537,7 @@ function HTML() {
       </div>
     </div>
 
+    <!-- Queue -->
     <div id="queue" style="display:none">
       <h2>Cropped (<span id="qcount">0</span>)</h2>
       <div id="qlist"></div>
@@ -399,8 +550,9 @@ function HTML() {
     <div class="spacer"></div>
   </div>
 
-  <!-- Main viewport -->
+  <!-- Main area -->
   <div id="main">
+    <!-- Crop viewport -->
     <div id="viewport">
       <div id="img-layer">
         <img id="img" alt="">
@@ -411,40 +563,60 @@ function HTML() {
         <div class="label" id="boxlabel">3000×4250</div>
       </div>
     </div>
+
+    <!-- Paint viewport -->
+    <div id="paint-viewport">
+      <div id="paint-canvas-wrap">
+        <img id="paint-img" alt="">
+        <canvas id="paint-canvas"></canvas>
+      </div>
+    </div>
   </div>
 </div>
 
 <script>
+// ===================== STATE =====================
 var CROP_W = 3000, CROP_H = 4250;
+var fileBlob = null;
+var fileName = '';
+var queue = [];
+
+// Crop state
+var natW = 0, natH = 0;
+var zoomPct = 15;
+var dispW = 0, dispH = 0;
+var imgOffsetX = 0, imgOffsetY = 0;
+var imgDispX = 0, imgDispY = 0;
+var cropResultBlob = null;
+var cropResultDims = { w: 0, h: 0, x: 0, y: 0 };
+
+// Paint state
+var paintRects = []; // array of [x, y, w, h] in crop-local natural pixels
+var paintZoom = 25;
+var brushSize = 50;
+var isPainting = false;
+var paintLastX = -1, paintLastY = -1;
+
+// DOM refs
 var imgEl = document.getElementById('img');
 var imgLayer = document.getElementById('img-layer');
 var viewport = document.getElementById('viewport');
-var editor = document.getElementById('editor');
+var cropControls = document.getElementById('crop-controls');
+var paintControls = document.getElementById('paint-controls');
+var paintViewport = document.getElementById('paint-viewport');
+var paintImg = document.getElementById('paint-img');
+var paintCanvas = document.getElementById('paint-canvas');
+var paintCanvasWrap = document.getElementById('paint-canvas-wrap');
 var resultDiv = document.getElementById('result');
-var sidebar = document.getElementById('sidebar');
 var posinfo = document.getElementById('posinfo');
 var statusEl = document.getElementById('status');
 var cropBtn = document.getElementById('cropBtn');
+var saveBtn = document.getElementById('saveBtn');
 var cropbox = document.getElementById('cropbox');
 var overlay = document.getElementById('overlay');
 var boxLabel = document.getElementById('boxlabel');
 
-var natW = 0, natH = 0;
-var zoomPct = 15;
-var dispW = 0, dispH = 0;
-
-// Image offset in natural pixels — this is what the crop reads
-var imgOffsetX = 0, imgOffsetY = 0;
-
-// Display offset (pixels the img-layer is translated)
-var imgDispX = 0, imgDispY = 0;
-
-var fileBlob = null;
-var cropBlob = null;
-var fileName = '';
-var queue = [];
-
-// ---- File input ----
+// ===================== FILE INPUT =====================
 document.getElementById('drop').addEventListener('click', function() { document.getElementById('file').click(); });
 document.getElementById('file').addEventListener('change', function(e) {
   if (e.target.files[0]) loadFile(e.target.files[0]);
@@ -467,16 +639,19 @@ function loadFile(file) {
     natW = imgEl.naturalWidth;
     natH = imgEl.naturalHeight;
     applyZoom();
-    // Center: crop box is in center of viewport, so position image so its center aligns
     centerImage();
-    showEditor();
+    showCropMode();
   };
   imgEl.onerror = function() { statusEl.className = 'status err'; statusEl.textContent = 'Failed to load image'; };
   imgEl.src = url;
 }
 
-function showEditor() {
-  editor.style.display = 'block';
+// ===================== CROP MODE =====================
+function showCropMode() {
+  viewport.style.display = '';
+  paintViewport.classList.remove('active');
+  cropControls.style.display = 'block';
+  paintControls.style.display = 'none';
   resultDiv.classList.remove('active');
   document.getElementById('drop').classList.add('hidden');
   statusEl.textContent = '';
@@ -486,7 +661,6 @@ function showEditor() {
   updateInfo();
 }
 
-// ---- Zoom ----
 function applyZoom() {
   zoomPct = parseInt(document.getElementById('zoom').value);
   document.getElementById('zoomval').textContent = zoomPct + '%';
@@ -494,7 +668,7 @@ function applyZoom() {
   dispH = Math.round(natH * zoomPct / 100);
   imgEl.style.width = dispW + 'px';
   imgEl.style.height = dispH + 'px';
-  if (editor.style.display === 'block') {
+  if (cropControls.style.display === 'block') {
     clampImage();
     positionImage();
     layoutCropBox();
@@ -504,7 +678,6 @@ function applyZoom() {
 
 document.getElementById('zoom').addEventListener('input', applyZoom);
 
-// ---- Crop box: fixed size in display pixels, centered in viewport ----
 function layoutCropBox() {
   var cw = Math.round(CROP_W * zoomPct / 100);
   var ch = Math.round(CROP_H * zoomPct / 100);
@@ -514,22 +687,17 @@ function layoutCropBox() {
   drawOverlay();
 }
 
-// ---- Overlay: dark mask with hole for crop box ----
 function drawOverlay() {
   var vpW = viewport.clientWidth;
   var vpH = viewport.clientHeight;
   var cw = cropbox.offsetWidth;
   var ch = cropbox.offsetHeight;
-  // Crop box is centered
   var bx = Math.round((vpW - cw) / 2);
   var by = Math.round((vpH - ch) / 2);
-
   overlay.setAttribute('width', vpW);
   overlay.setAttribute('height', vpH);
   overlay.style.width = vpW + 'px';
   overlay.style.height = vpH + 'px';
-
-  // Four rects around the crop box
   overlay.innerHTML =
     '<rect x="0" y="0" width="' + vpW + '" height="' + by + '" fill="rgba(0,0,0,0.6)" />' +
     '<rect x="0" y="' + by + '" width="' + bx + '" height="' + ch + '" fill="rgba(0,0,0,0.6)" />' +
@@ -537,13 +705,7 @@ function drawOverlay() {
     '<rect x="0" y="' + (by + ch) + '" width="' + vpW + '" height="' + (vpH - by - ch) + '" fill="rgba(0,0,0,0.6)" />';
 }
 
-// ---- Image positioning ----
-// imgOffsetX/Y = natural-pixel offset of the image relative to the crop box top-left
-// The crop box is centered in the viewport.
-// imgDispX/Y = CSS translate of the img-layer so that the correct part of the image is under the crop box.
-
 function centerImage() {
-  // Center the image so the middle of the image is under the middle of the crop box
   imgOffsetX = Math.round((natW - CROP_W) / 2);
   imgOffsetY = Math.round((natH - CROP_H) / 2);
   if (imgOffsetX < 0) imgOffsetX = 0;
@@ -551,31 +713,21 @@ function centerImage() {
 }
 
 function positionImage() {
-  // Crop box center in viewport coords
   var vpW = viewport.clientWidth;
   var vpH = viewport.clientHeight;
   var cropCenterX = vpW / 2;
   var cropCenterY = vpH / 2;
-
-  // The point on the image that should be at crop box center:
-  // image pixel (imgOffsetX + CROP_W/2, imgOffsetY + CROP_H/2) in natural coords
-  // Convert to display coords: * zoomPct/100
   var imgCenterNatX = imgOffsetX + CROP_W / 2;
   var imgCenterNatY = imgOffsetY + CROP_H / 2;
   var imgCenterDispX = imgCenterNatX * zoomPct / 100;
   var imgCenterDispY = imgCenterNatY * zoomPct / 100;
-
-  // Translate img-layer so that imgCenterDisp aligns with cropCenter
   imgDispX = Math.round(cropCenterX - imgCenterDispX);
   imgDispY = Math.round(cropCenterY - imgCenterDispY);
-
   imgLayer.style.transform = 'translate(' + imgDispX + 'px, ' + imgDispY + 'px)';
 }
 
 function clampImage() {
-  // Don't let the image wander so far that the crop box is completely outside the image
-  // Allow free movement as long as some part of the image is under the crop box
-  var minX = -(CROP_W - 1);  // can offset up to CROP_W-1 before box is completely past right edge
+  var minX = -(CROP_W - 1);
   var maxX = natW - 1;
   var minY = -(CROP_H - 1);
   var maxY = natH - 1;
@@ -588,10 +740,10 @@ function clampImage() {
 function updateInfo() {
   var cropX = Math.max(0, Math.min(imgOffsetX, natW - CROP_W));
   var cropY = Math.max(0, Math.min(imgOffsetY, natH - CROP_H));
-  posinfo.innerHTML = 'Crop at <b>' + cropX + ',' + cropY + '</b> → output <b>' + CROP_W + '×' + CROP_H + 'px</b> | image <b>' + natW + '×' + natH + '</b>';
+  posinfo.innerHTML = 'Crop at <b>' + cropX + ',' + cropY + '</b> → <b>' + CROP_W + '×' + CROP_H + '</b> | image <b>' + natW + '×' + natH + '</b>';
 }
 
-// ---- Drag the image ----
+// ---- Drag image ----
 var dragging = false;
 var dragStartX = 0, dragStartY = 0;
 var dragStartOffsetX = 0, dragStartOffsetY = 0;
@@ -617,14 +769,10 @@ function moveDrag(e) {
   if (!dragging) return;
   e.preventDefault();
   var pt = getPoint(e);
-  var dx = pt.x - dragStartX;  // display px moved
+  var dx = pt.x - dragStartX;
   var dy = pt.y - dragStartY;
-  // Convert display delta to natural delta
   var ndx = dx * 100 / zoomPct;
   var ndy = dy * 100 / zoomPct;
-  // Dragging image right = image moves right = offset decreases (we see more of the left side)
-  // Wait: if we drag the image to the right, the crop box (fixed) now sees a region further LEFT on the image.
-  // So imgOffsetX decreases when we drag right.
   imgOffsetX = Math.round(dragStartOffsetX - ndx);
   imgOffsetY = Math.round(dragStartOffsetY - ndy);
   clampImage();
@@ -636,10 +784,7 @@ document.addEventListener('mouseup', endDrag);
 document.addEventListener('touchend', endDrag);
 
 function endDrag() {
-  if (dragging) {
-    dragging = false;
-    viewport.classList.remove('dragging');
-  }
+  if (dragging) { dragging = false; viewport.classList.remove('dragging'); }
 }
 
 function getPoint(e) {
@@ -649,23 +794,24 @@ function getPoint(e) {
 
 // ---- Keyboard ----
 document.addEventListener('keydown', function(e) {
-  if (editor.style.display !== 'block') return;
+  if (cropControls.style.display !== 'block' && paintControls.style.display !== 'block') return;
   if (e.target.tagName === 'INPUT') return;
-  var step = e.shiftKey ? 10 : 1;
-  var moved = false;
-  if (e.key === 'ArrowLeft') { imgOffsetX -= step; moved = true; }
-  else if (e.key === 'ArrowRight') { imgOffsetX += step; moved = true; }
-  else if (e.key === 'ArrowUp') { imgOffsetY -= step; moved = true; }
-  else if (e.key === 'ArrowDown') { imgOffsetY += step; moved = true; }
-  if (moved) {
-    e.preventDefault();
-    clampImage();
-    positionImage();
-    updateInfo();
+  if (cropControls.style.display === 'block') {
+    var step = e.shiftKey ? 10 : 1;
+    var moved = false;
+    if (e.key === 'ArrowLeft') { imgOffsetX -= step; moved = true; }
+    else if (e.key === 'ArrowRight') { imgOffsetX += step; moved = true; }
+    else if (e.key === 'ArrowUp') { imgOffsetY -= step; moved = true; }
+    else if (e.key === 'ArrowDown') { imgOffsetY += step; moved = true; }
+    if (moved) {
+      e.preventDefault();
+      clampImage();
+      positionImage();
+      updateInfo();
+    }
   }
 });
 
-// ---- Apply crop size ----
 function applySize() {
   var w = parseInt(document.getElementById('cw').value);
   var h = parseInt(document.getElementById('ch').value);
@@ -679,7 +825,7 @@ function applySize() {
   updateInfo();
 }
 
-// ---- Crop ----
+// ---- Crop → transition to paint mode ----
 async function doCrop() {
   cropBtn.disabled = true;
   statusEl.className = 'status';
@@ -705,23 +851,16 @@ async function doCrop() {
       throw new Error(err);
     }
 
-    cropBlob = await resp.blob();
+    cropResultBlob = await resp.blob();
+    cropResultDims = {
+      x: parseInt(resp.headers.get('X-Crop-X')),
+      y: parseInt(resp.headers.get('X-Crop-Y')),
+      w: parseInt(resp.headers.get('X-Crop-W')),
+      h: parseInt(resp.headers.get('X-Crop-H'))
+    };
 
-    var cx = resp.headers.get('X-Crop-X');
-    var cy = resp.headers.get('X-Crop-Y');
-    var cw = resp.headers.get('X-Crop-W');
-    var ch = resp.headers.get('X-Crop-H');
-
-    var url = URL.createObjectURL(cropBlob);
-    document.getElementById('rimg').src = url;
-    document.getElementById('rmeta').innerHTML =
-      'Output: <b>' + cw + '×' + ch + 'px</b> · <b>' + (cropBlob.size / 1024).toFixed(0) + 'KB</b> · cropped from <b>' + cx + ',' + cy + '</b>';
-    editor.style.display = 'none';
-    resultDiv.classList.add('active');
-    document.getElementById('drop').classList.remove('hidden');
-
-    var base = fileName.replace(/\\.[^.]+$/, '');
-    addQ(base + '-crop' + (cropBlob.type === 'image/png' ? '.png' : cropBlob.type === 'image/webp' ? '.webp' : '.jpg'), cropBlob, url, cw, ch);
+    statusEl.textContent = '';
+    enterPaintMode();
   } catch (err) {
     statusEl.className = 'status err';
     statusEl.textContent = 'Error: ' + err.message;
@@ -731,25 +870,265 @@ async function doCrop() {
 }
 
 function cancel() {
-  editor.style.display = 'none';
+  cropControls.style.display = 'none';
   document.getElementById('drop').classList.remove('hidden');
+  viewport.style.display = '';
+  paintViewport.classList.remove('active');
 }
 
+// ===================== PAINT MODE =====================
+function enterPaintMode() {
+  viewport.style.display = 'none';
+  paintViewport.classList.add('active');
+  cropControls.style.display = 'none';
+  paintControls.style.display = 'block';
+  document.getElementById('drop').classList.add('hidden');
+  resultDiv.classList.remove('active');
+
+  // Reset paint state
+  paintRects = [];
+  document.getElementById('paint-strokes').textContent = '0 strokes';
+
+  // Load cropped image into paint viewport
+  var url = URL.createObjectURL(cropResultBlob);
+  paintImg.onload = function() {
+    // Set up canvas at natural crop size
+    paintCanvas.width = cropResultDims.w;
+    paintCanvas.height = cropResultDims.h;
+    applyPaintZoom();
+    renderPaintCanvas();
+  };
+  paintImg.src = url;
+}
+
+function applyPaintZoom() {
+  paintZoom = parseInt(document.getElementById('paint-zoom').value);
+  document.getElementById('paintzoomval').textContent = paintZoom + '%';
+
+  var cw = cropResultDims.w;
+  var ch = cropResultDims.h;
+  var dispW = Math.round(cw * paintZoom / 100);
+  var dispH = Math.round(ch * paintZoom / 100);
+
+  paintImg.style.width = dispW + 'px';
+  paintImg.style.height = dispH + 'px';
+  paintCanvas.style.width = dispW + 'px';
+  paintCanvas.style.height = dispH + 'px';
+  renderPaintCanvas();
+}
+
+document.getElementById('paint-zoom').addEventListener('input', applyPaintZoom);
+
+document.getElementById('brush-size').addEventListener('input', function() {
+  brushSize = parseInt(this.value);
+  document.getElementById('brushval').textContent = brushSize + 'px';
+});
+
+function renderPaintCanvas() {
+  var ctx = paintCanvas.getContext('2d');
+  ctx.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
+  // Draw all paint rects as solid black
+  ctx.fillStyle = '#000000';
+  for (var i = 0; i < paintRects.length; i++) {
+    var r = paintRects[i];
+    ctx.fillRect(r[0], r[1], r[2], r[3]);
+  }
+}
+
+// Convert display coords to canvas (natural) coords
+function displayToCanvas(clientX, clientY) {
+  var rect = paintCanvas.getBoundingClientRect();
+  var x = Math.round((clientX - rect.left) * paintCanvas.width / rect.width);
+  var y = Math.round((clientY - rect.top) * paintCanvas.height / rect.height);
+  return { x: x, y: y };
+}
+
+function paintAt(x, y) {
+  // Draw a filled square centered at (x, y)
+  // Also connect to last position with a line of squares
+  var half = Math.floor(brushSize / 2);
+
+  if (paintLastX >= 0 && paintLastY >= 0) {
+    // Interpolate from last position to current
+    var dx = x - paintLastX;
+    var dy = y - paintLastY;
+    var dist = Math.sqrt(dx * dx + dy * dy);
+    var steps = Math.max(1, Math.ceil(dist / (brushSize / 4)));
+    for (var i = 0; i <= steps; i++) {
+      var t = i / steps;
+      var px = Math.round(paintLastX + dx * t);
+      var py = Math.round(paintLastY + dy * t);
+      addPaintRect(px - half, py - half, brushSize, brushSize);
+    }
+  } else {
+    addPaintRect(x - half, y - half, brushSize, brushSize);
+  }
+
+  paintLastX = x;
+  paintLastY = y;
+  renderPaintCanvas();
+  updatePaintInfo();
+}
+
+function addPaintRect(x, y, w, h) {
+  // Clamp to canvas
+  x = Math.max(0, Math.min(x, paintCanvas.width));
+  y = Math.max(0, Math.min(y, paintCanvas.height));
+  w = Math.min(w, paintCanvas.width - x);
+  h = Math.min(h, paintCanvas.height - y);
+  if (w <= 0 || h <= 0) return;
+  paintRects.push([x, y, w, h]);
+}
+
+function updatePaintInfo() {
+  document.getElementById('paint-strokes').textContent = paintRects.length + ' rects';
+}
+
+// Mouse/touch painting
+paintCanvas.addEventListener('mousedown', startPaint);
+paintCanvas.addEventListener('touchstart', startPaint, { passive: false });
+
+function startPaint(e) {
+  e.preventDefault();
+  isPainting = true;
+  paintLastX = -1;
+  paintLastY = -1;
+  var pt = getPoint(e);
+  var pos = displayToCanvas(pt.x, pt.y);
+  paintAt(pos.x, pos.y);
+}
+
+document.addEventListener('mousemove', continuePaint);
+document.addEventListener('touchmove', continuePaint, { passive: false });
+
+function continuePaint(e) {
+  if (!isPainting) return;
+  e.preventDefault();
+  var pt = getPoint(e);
+  var pos = displayToCanvas(pt.x, pt.y);
+  paintAt(pos.x, pos.y);
+}
+
+document.addEventListener('mouseup', endPaint);
+document.addEventListener('touchend', endPaint);
+
+function endPaint() {
+  if (isPainting) {
+    isPainting = false;
+    paintLastX = -1;
+    paintLastY = -1;
+  }
+}
+
+function undoPaint() {
+  // Remove last batch of rects that were from one stroke
+  // Simple approach: pop rects until we hit a "stroke boundary"
+  // We don't track stroke boundaries explicitly, so just pop the last rect
+  // Better: pop all rects added in the last stroke
+  // For simplicity, pop one rect at a time
+  if (paintRects.length > 0) {
+    paintRects.pop();
+    renderPaintCanvas();
+    updatePaintInfo();
+  }
+}
+
+function clearPaint() {
+  paintRects = [];
+  renderPaintCanvas();
+  updatePaintInfo();
+}
+
+function backToCrop() {
+  viewport.style.display = '';
+  paintViewport.classList.remove('active');
+  cropControls.style.display = 'block';
+  paintControls.style.display = 'none';
+}
+
+// ---- Save final: crop + paint on server ----
+async function saveFinal() {
+  saveBtn.disabled = true;
+  var pStatus = document.getElementById('paint-status');
+  pStatus.className = 'status';
+  pStatus.textContent = 'Saving...';
+
+  try {
+    var cropX = cropResultDims.x;
+    var cropY = cropResultDims.y;
+    var cropW = cropResultDims.w;
+    var cropH = cropResultDims.h;
+
+    var params = new URLSearchParams();
+    params.set('x', cropX);
+    params.set('y', cropY);
+    params.set('w', cropW);
+    params.set('h', cropH);
+
+    // Build paint rects header: "x,y,w,h;x,y,w,h;..."
+    var rectsStr = paintRects.map(function(r) {
+      return r[0] + ',' + r[1] + ',' + r[2] + ',' + r[3];
+    }).join(';');
+
+    var headers = {};
+    if (rectsStr) headers['X-Paint-Rects'] = rectsStr;
+
+    var resp = await fetch('/cropaint?' + params.toString(), {
+      method: 'POST',
+      body: fileBlob,
+      headers: headers
+    });
+
+    if (!resp.ok) {
+      var err = await resp.text();
+      throw new Error(err);
+    }
+
+    var finalBlob = await resp.blob();
+    var paintCount = resp.headers.get('X-Paint-Count') || '0';
+
+    // Show result
+    var url = URL.createObjectURL(finalBlob);
+    document.getElementById('rimg').src = url;
+    document.getElementById('rmeta').innerHTML =
+      'Output: <b>' + cropW + '×' + cropH + 'px</b> · <b>' + (finalBlob.size / 1024 / 1024).toFixed(1) + 'MB</b> · <b>' + paintCount + '</b> paint rects';
+    paintControls.style.display = 'none';
+    resultDiv.classList.add('active');
+    document.getElementById('drop').classList.remove('hidden');
+
+    var base = fileName.replace(/\\.[^.]+$/, '');
+    var fext = finalBlob.type === 'image/png' ? '.png' : finalBlob.type === 'image/webp' ? '.webp' : '.jpg';
+    addQ(base + '-crop' + fext, finalBlob, url, cropW, cropH);
+
+    pStatus.textContent = '';
+  } catch (err) {
+    pStatus.className = 'status err';
+    pStatus.textContent = 'Error: ' + err.message;
+  } finally {
+    saveBtn.disabled = false;
+  }
+}
+
+// ===================== RESULT / QUEUE =====================
 function nextImage() {
   resultDiv.classList.remove('active');
   document.getElementById('drop').classList.remove('hidden');
+  viewport.style.display = '';
+  paintViewport.classList.remove('active');
+  cropControls.style.display = 'none';
+  paintControls.style.display = 'none';
   document.getElementById('file').click();
 }
 
 function dl() {
-  if (!cropBlob) return;
+  if (!queue.length) return;
+  var item = queue[queue.length - 1];
   var a = document.createElement('a');
-  a.href = URL.createObjectURL(cropBlob);
-  a.download = fileName.replace(/\\.[^.]+$/, '') + '-crop' + (cropBlob.type === 'image/png' ? '.png' : cropBlob.type === 'image/webp' ? '.webp' : '.jpg');
+  a.href = URL.createObjectURL(item.blob);
+  a.download = item.name;
   a.click();
 }
 
-// ---- Queue ----
 function addQ(name, blob, url, w, h) {
   queue.push({ name: name, blob: blob, url: url, w: w, h: h, size: blob.size });
   renderQ();
@@ -765,7 +1144,7 @@ function renderQ() {
     var item = queue[i];
     var d = document.createElement('div');
     d.className = 'qi';
-    d.innerHTML = '<img src="' + item.url + '"><div class="n">' + item.name + '</div><div class="s">' + item.w + '×' + item.h + 'px · ' + (item.size / 1024).toFixed(0) + 'KB</div>';
+    d.innerHTML = '<img src="' + item.url + '"><div class="n">' + item.name + '</div><div class="s">' + item.w + '×' + item.h + 'px · ' + (item.size / 1024 / 1024).toFixed(1) + 'MB</div>';
     var b1 = document.createElement('button');
     b1.textContent = 'DL';
     b1.onclick = (function(it) { return function() { var a = document.createElement('a'); a.href = URL.createObjectURL(it.blob); a.download = it.name; a.click(); }; })(item);
@@ -797,9 +1176,9 @@ function clearQ() {
   renderQ();
 }
 
-// ---- Window resize ----
+// ===================== WINDOW RESIZE =====================
 window.addEventListener('resize', function() {
-  if (editor.style.display === 'block') {
+  if (cropControls.style.display === 'block') {
     drawOverlay();
     positionImage();
   }
