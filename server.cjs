@@ -235,58 +235,66 @@ function HTML() {
 <title>Card Crop — Lossless 3000×4250</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: -apple-system, system-ui, sans-serif; background: #111; color: #ddd; min-height: 100vh; }
-  .wrap { max-width: 1400px; margin: 0 auto; padding: 20px; }
-  h1 { font-size: 1.1rem; margin-bottom: 4px; }
-  .sub { color: #666; font-size: 0.75rem; margin-bottom: 16px; }
+  body { font-family: -apple-system, system-ui, sans-serif; background: #111; color: #ddd; height: 100vh; overflow: hidden; }
+
+  .layout { display: flex; height: 100vh; }
+
+  /* Sidebar */
+  #sidebar {
+    width: 280px; flex-shrink: 0; background: #181818; border-right: 1px solid #333;
+    display: flex; flex-direction: column; overflow-y: auto; padding: 16px;
+  }
+  #sidebar.hidden { display: none; }
+  h1 { font-size: 1.1rem; margin-bottom: 2px; }
+  .sub { color: #666; font-size: 0.7rem; margin-bottom: 16px; line-height: 1.4; }
   .sub b { color: #0cf; }
 
-  #drop { border: 2px dashed #444; border-radius: 8px; padding: 50px; text-align: center; color: #666; cursor: pointer; transition: border-color 0.2s; }
+  .section { margin-bottom: 16px; }
+  .section-title { font-size: 0.7rem; text-transform: uppercase; color: #555; letter-spacing: 1px; margin-bottom: 8px; }
+
+  #drop { border: 2px dashed #444; border-radius: 8px; padding: 24px; text-align: center; color: #666; cursor: pointer; transition: border-color 0.2s; }
   #drop:hover { border-color: #2a7; color: #2a7; }
   #drop.drag { border-color: #0cf; color: #0cf; }
   #drop.hidden { display: none; }
   #drop input { display: none; }
 
-  #editor { display: none; }
-  #editor.active { display: flex; flex-direction: column; height: calc(100vh - 40px); }
-
-  .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 8px 0; flex-shrink: 0; }
-  .info { font-size: 0.78rem; color: #888; font-family: monospace; flex: 1; }
+  .field-row { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+  .lbl { font-size: 0.75rem; color: #888; }
+  input[type=number] { background: #222; border: 1px solid #444; color: #ddd; padding: 5px 8px; border-radius: 3px; width: 60px; font-family: monospace; font-size: 0.8rem; }
+  input[type=range] { flex: 1; }
+  .info { font-size: 0.72rem; color: #888; font-family: monospace; line-height: 1.5; margin-bottom: 8px; }
   .info b { color: #0cf; }
-  .lbl { font-size: 0.78rem; color: #888; }
-  .btn { padding: 8px 18px; border-radius: 4px; border: none; cursor: pointer; font-size: 0.82rem; font-weight: 500; }
+  .btn { padding: 7px 14px; border-radius: 4px; border: none; cursor: pointer; font-size: 0.8rem; font-weight: 500; }
   .btn-go { background: #1a6b1a; color: #fff; }
   .btn-go:hover { background: #228B22; }
   .btn-go:disabled { background: #333; color: #555; cursor: not-allowed; }
   .btn-no { background: #333; color: #aaa; }
   .btn-no:hover { background: #444; }
-  .hint { font-size: 0.72rem; color: #555; }
-  .status { font-size: 0.78rem; color: #888; }
+  .hint { font-size: 0.7rem; color: #555; line-height: 1.4; margin-bottom: 8px; }
+  .status { font-size: 0.72rem; color: #888; margin-top: 4px; }
   .status.err { color: #e55; }
   .status.ok { color: #5e5; }
 
-  /* Viewport: fills remaining space, crop box fixed in center */
+  /* Main area: viewport fills everything except sidebar */
+  #main { flex: 1; display: flex; flex-direction: column; position: relative; }
+
   #viewport {
     flex: 1; position: relative; overflow: hidden; background: #000;
-    border: 1px solid #333; border-radius: 4px; margin: 8px 0;
     cursor: grab;
   }
   #viewport.dragging { cursor: grabbing; }
 
-  /* Image layer: positioned absolutely, we move it around */
   #img-layer {
     position: absolute; transform-origin: 0 0;
     will-change: transform;
   }
   #img-layer img { display: block; }
 
-  /* Dark overlay with a hole punched out for the crop box */
   #overlay {
     position: absolute; top: 0; left: 0; width: 100%; height: 100%;
     pointer-events: none; z-index: 10;
   }
 
-  /* Fixed crop box in center of viewport */
   #cropbox {
     position: absolute; top: 50%; left: 50%;
     border: 2px solid #0cf; box-sizing: border-box;
@@ -303,45 +311,96 @@ function HTML() {
     font-family: monospace; white-space: nowrap;
   }
 
-  #result { display: none; margin-top: 16px; }
+  /* Result view (shown in sidebar area when cropping is done) */
+  #result { display: none; margin-bottom: 16px; }
   #result.active { display: block; }
-  #result img { max-width: 100%; max-height: 500px; border: 1px solid #333; border-radius: 4px; }
-  .rmeta { font-size: 0.78rem; color: #888; margin: 8px 0; font-family: monospace; }
+  #result img { max-width: 100%; max-height: 300px; border: 1px solid #333; border-radius: 4px; }
+  .rmeta { font-size: 0.72rem; color: #888; margin: 6px 0; font-family: monospace; }
   .rmeta b { color: #0cf; }
 
-  #queue { margin-top: 24px; }
-  #queue h2 { font-size: 0.85rem; color: #777; margin-bottom: 8px; }
-  .qi { display: flex; align-items: center; gap: 10px; background: #1a1a1a; border-radius: 4px; padding: 6px 10px; margin-bottom: 4px; font-size: 0.78rem; }
-  .qi img { width: 40px; height: 40px; object-fit: cover; border-radius: 3px; }
+  #queue { margin-bottom: 16px; }
+  #queue h2 { font-size: 0.8rem; color: #777; margin-bottom: 6px; }
+  .qi { display: flex; align-items: center; gap: 8px; background: #1a1a1a; border-radius: 4px; padding: 5px 8px; margin-bottom: 3px; font-size: 0.72rem; }
+  .qi img { width: 32px; height: 32px; object-fit: cover; border-radius: 3px; }
   .qi .n { flex: 1; color: #aaa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .qi .s { color: #555; font-family: monospace; font-size: 0.72rem; }
-  .qi button { font-size: 0.7rem; padding: 3px 8px; border: 1px solid #444; background: #222; color: #888; border-radius: 3px; cursor: pointer; }
+  .qi .s { color: #555; font-family: monospace; font-size: 0.68rem; }
+  .qi button { font-size: 0.65rem; padding: 2px 6px; border: 1px solid #444; background: #222; color: #888; border-radius: 3px; cursor: pointer; }
   .qi button:hover { background: #2a2a2a; }
+
+  .spacer { flex: 1; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>Card Crop</h1>
-  <div class="sub">Fixed <b>3000×4250px</b> lossless crop. JPEG uses jpegtran (no re-encode). PNG/WebP uses PIL (lossless). No resize, no format conversion.</div>
+<div class="layout">
+  <!-- Sidebar -->
+  <div id="sidebar">
+    <h1>Card Crop</h1>
+    <div class="sub">Fixed <b>3000×4250px</b> lossless crop. JPEG: jpegtran. PNG/WebP: PIL.</div>
 
-  <div id="drop">
-    Drop or click to select image
-    <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
-  </div>
-
-  <div id="editor">
-    <div class="toolbar">
-      <span class="lbl">Crop:</span>
-      <input type="number" id="cw" value="3000" min="50" style="width:70px">
-      <span class="lbl">×</span>
-      <input type="number" id="ch" value="4250" min="50" style="width:70px">
-      <button class="btn btn-no" onclick="applySize()">Apply</button>
-      <span class="lbl" style="margin-left:12px">Zoom:</span>
-      <input type="range" id="zoom" min="10" max="100" value="15" style="flex:0; width:120px">
-      <span id="zoomval" class="lbl">15%</span>
-      <span class="info" id="posinfo"></span>
+    <div id="drop">
+      Drop or click to select image
+      <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
     </div>
 
+    <div id="editor" style="display:none">
+      <div class="section">
+        <div class="section-title">Crop Size</div>
+        <div class="field-row">
+          <input type="number" id="cw" value="3000" min="50">
+          <span class="lbl">×</span>
+          <input type="number" id="ch" value="4250" min="50">
+          <button class="btn btn-no" onclick="applySize()">Apply</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Zoom</div>
+        <div class="field-row">
+          <input type="range" id="zoom" min="10" max="100" value="15">
+          <span id="zoomval" class="lbl">15%</span>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Info</div>
+        <div class="info" id="posinfo"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">Actions</div>
+        <div class="field-row">
+          <button class="btn btn-no" onclick="cancel()">Cancel</button>
+          <button class="btn btn-go" id="cropBtn" onclick="doCrop()">Crop &amp; Save</button>
+        </div>
+        <div class="hint">Drag the image to position it behind the fixed crop box. Arrow keys = 1px, Shift+Arrow = 10px.</div>
+        <div class="status" id="status"></div>
+      </div>
+    </div>
+
+    <div id="result">
+      <div class="section-title">Result</div>
+      <img id="rimg" alt="">
+      <div class="rmeta" id="rmeta"></div>
+      <div class="field-row">
+        <button class="btn btn-no" onclick="nextImage()">Next</button>
+        <button class="btn btn-go" onclick="dl()">Download</button>
+      </div>
+    </div>
+
+    <div id="queue" style="display:none">
+      <h2>Cropped (<span id="qcount">0</span>)</h2>
+      <div id="qlist"></div>
+      <div class="field-row">
+        <button class="btn btn-go" onclick="dlAll()">Download All</button>
+        <button class="btn btn-no" onclick="clearQ()">Clear</button>
+      </div>
+    </div>
+
+    <div class="spacer"></div>
+  </div>
+
+  <!-- Main viewport -->
+  <div id="main">
     <div id="viewport">
       <div id="img-layer">
         <img id="img" alt="">
@@ -351,31 +410,6 @@ function HTML() {
         <div class="crosshair"></div>
         <div class="label" id="boxlabel">3000×4250</div>
       </div>
-    </div>
-
-    <div class="toolbar">
-      <span class="hint">Drag the image to position it behind the fixed crop box. Arrow keys = 1px, Shift+Arrow = 10px.</span>
-      <button class="btn btn-no" onclick="cancel()">Cancel</button>
-      <button class="btn btn-go" id="cropBtn" onclick="doCrop()">Crop &amp; Save</button>
-      <span class="status" id="status"></span>
-    </div>
-  </div>
-
-  <div id="result">
-    <img id="rimg" alt="">
-    <div class="rmeta" id="rmeta"></div>
-    <div class="toolbar">
-      <button class="btn btn-no" onclick="nextImage()">Next Image</button>
-      <button class="btn btn-go" onclick="dl()">Download</button>
-    </div>
-  </div>
-
-  <div id="queue" style="display:none">
-    <h2>Cropped (<span id="qcount">0</span>)</h2>
-    <div id="qlist"></div>
-    <div class="toolbar">
-      <button class="btn btn-go" onclick="dlAll()">Download All</button>
-      <button class="btn btn-no" onclick="clearQ()">Clear</button>
     </div>
   </div>
 </div>
@@ -387,6 +421,7 @@ var imgLayer = document.getElementById('img-layer');
 var viewport = document.getElementById('viewport');
 var editor = document.getElementById('editor');
 var resultDiv = document.getElementById('result');
+var sidebar = document.getElementById('sidebar');
 var posinfo = document.getElementById('posinfo');
 var statusEl = document.getElementById('status');
 var cropBtn = document.getElementById('cropBtn');
@@ -441,7 +476,7 @@ function loadFile(file) {
 }
 
 function showEditor() {
-  editor.classList.add('active');
+  editor.style.display = 'block';
   resultDiv.classList.remove('active');
   document.getElementById('drop').classList.add('hidden');
   statusEl.textContent = '';
@@ -459,7 +494,7 @@ function applyZoom() {
   dispH = Math.round(natH * zoomPct / 100);
   imgEl.style.width = dispW + 'px';
   imgEl.style.height = dispH + 'px';
-  if (editor.classList.contains('active')) {
+  if (editor.style.display === 'block') {
     clampImage();
     positionImage();
     layoutCropBox();
@@ -614,7 +649,7 @@ function getPoint(e) {
 
 // ---- Keyboard ----
 document.addEventListener('keydown', function(e) {
-  if (!editor.classList.contains('active')) return;
+  if (editor.style.display !== 'block') return;
   if (e.target.tagName === 'INPUT') return;
   var step = e.shiftKey ? 10 : 1;
   var moved = false;
@@ -681,7 +716,7 @@ async function doCrop() {
     document.getElementById('rimg').src = url;
     document.getElementById('rmeta').innerHTML =
       'Output: <b>' + cw + '×' + ch + 'px</b> · <b>' + (cropBlob.size / 1024).toFixed(0) + 'KB</b> · cropped from <b>' + cx + ',' + cy + '</b>';
-    editor.classList.remove('active');
+    editor.style.display = 'none';
     resultDiv.classList.add('active');
     document.getElementById('drop').classList.remove('hidden');
 
@@ -696,7 +731,7 @@ async function doCrop() {
 }
 
 function cancel() {
-  editor.classList.remove('active');
+  editor.style.display = 'none';
   document.getElementById('drop').classList.remove('hidden');
 }
 
@@ -764,7 +799,7 @@ function clearQ() {
 
 // ---- Window resize ----
 window.addEventListener('resize', function() {
-  if (editor.classList.contains('active')) {
+  if (editor.style.display === 'block') {
     drawOverlay();
     positionImage();
   }
