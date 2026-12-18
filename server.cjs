@@ -500,7 +500,7 @@ function HTML() {
 
       <div class="section">
         <div class="section-title">Info</div>
-        <div class="info" id="paint-info">Click and drag to draw a black rectangle. Release to fill.</div>
+        <div class="info" id="paint-info">Click-drag to draw black rectangle. Scroll to zoom. Hold Space + drag to pan.</div>
         <div class="info" id="paint-strokes">0 rects</div>
       </div>
 
@@ -588,6 +588,10 @@ var paintZoom = 25;
 var isDrawing = false; // currently dragging to draw a rectangle
 var drawStartX = -1, drawStartY = -1; // start of current drag in canvas coords
 var drawCurX = -1, drawCurY = -1; // current mouse position in canvas coords
+var spaceDown = false; // space held = pan mode
+var isPanning = false; // currently panning
+var panStartX = 0, panStartY = 0; // scroll position at pan start
+var panStartClientX = 0, panStartClientY = 0;
 
 // DOM refs
 var imgEl = document.getElementById('img');
@@ -909,6 +913,65 @@ function applyPaintZoom() {
   renderPaintCanvas();
 }
 
+// Mouse scroll to zoom (in paint mode)
+paintViewport.addEventListener('wheel', function(e) {
+  if (paintControls.style.display !== 'block') return;
+  e.preventDefault();
+  var delta = e.deltaY > 0 ? -5 : 5;
+  var newZoom = Math.max(10, Math.min(100, paintZoom + delta));
+  if (newZoom !== paintZoom) {
+    document.getElementById('paint-zoom').value = newZoom;
+    applyPaintZoom();
+  }
+}, { passive: false });
+
+// Track space key for pan mode
+document.addEventListener('keydown', function(e) {
+  if (paintControls.style.display !== 'block') return;
+  if (e.target.tagName === 'INPUT') return;
+  if (e.code === 'Space' && !spaceDown) {
+    spaceDown = true;
+    paintViewport.style.cursor = 'grab';
+    e.preventDefault();
+  }
+});
+
+document.addEventListener('keyup', function(e) {
+  if (e.code === 'Space') {
+    spaceDown = false;
+    isPanning = false;
+    paintViewport.style.cursor = '';
+  }
+});
+
+// Space+drag to pan (in paint mode)
+paintViewport.addEventListener('mousedown', function(e) {
+  if (!spaceDown) return;
+  e.preventDefault();
+  isPanning = true;
+  paintViewport.style.cursor = 'grabbing';
+  panStartClientX = e.clientX;
+  panStartClientY = e.clientY;
+  panStartX = paintViewport.scrollLeft;
+  panStartY = paintViewport.scrollTop;
+});
+
+document.addEventListener('mousemove', function(e) {
+  if (!isPanning) return;
+  e.preventDefault();
+  var dx = e.clientX - panStartClientX;
+  var dy = e.clientY - panStartClientY;
+  paintViewport.scrollLeft = panStartX - dx;
+  paintViewport.scrollTop = panStartY - dy;
+});
+
+document.addEventListener('mouseup', function() {
+  if (isPanning) {
+    isPanning = false;
+    paintViewport.style.cursor = spaceDown ? 'grab' : '';
+  }
+});
+
 document.getElementById('paint-zoom').addEventListener('input', applyPaintZoom);
 
 function renderPaintCanvas() {
@@ -945,8 +1008,11 @@ function updatePaintInfo() {
   document.getElementById('paint-strokes').textContent = paintRects.length + ' rects';
 }
 
-// Click-drag to draw a black rectangle
-paintCanvas.addEventListener('mousedown', startDraw);
+// Click-drag to draw a black rectangle (only when not panning with space)
+paintCanvas.addEventListener('mousedown', function(e) {
+  if (spaceDown) return; // space = pan mode, don't draw
+  startDraw(e);
+});
 paintCanvas.addEventListener('touchstart', startDraw, { passive: false });
 
 function startDraw(e) {
@@ -965,7 +1031,7 @@ document.addEventListener('mousemove', continueDraw);
 document.addEventListener('touchmove', continueDraw, { passive: false });
 
 function continueDraw(e) {
-  if (!isDrawing) return;
+  if (!isDrawing || spaceDown) return;
   e.preventDefault();
   var pt = getPoint(e);
   var pos = displayToCanvas(pt.x, pt.y);
