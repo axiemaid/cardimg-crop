@@ -917,16 +917,54 @@ function applyPaintZoom() {
   renderPaintCanvas();
 }
 
-// Mouse scroll to zoom (in paint mode)
+// Mouse scroll to zoom (in paint mode) — zoom toward mouse position
 paintViewport.addEventListener('wheel', function(e) {
   if (paintControls.style.display !== 'block') return;
   e.preventDefault();
   var delta = e.deltaY > 0 ? -5 : 5;
   var newZoom = Math.max(10, Math.min(100, paintZoom + delta));
-  if (newZoom !== paintZoom) {
-    document.getElementById('paint-zoom').value = newZoom;
-    applyPaintZoom();
-  }
+  if (newZoom === paintZoom) return;
+
+  // Mouse position relative to canvas (in display pixels)
+  var rect = paintCanvas.getBoundingClientRect();
+  var mouseX = e.clientX - rect.left;
+  var mouseY = e.clientY - rect.top;
+
+  // What natural pixel is the mouse over before zoom?
+  var natX = mouseX * paintCanvas.width / rect.width;
+  var natY = mouseY * paintCanvas.height / rect.height;
+
+  var oldZoom = paintZoom;
+  paintZoom = newZoom;
+  document.getElementById('paint-zoom').value = newZoom;
+  document.getElementById('paintzoomval').textContent = newZoom + '%';
+
+  // Apply new size
+  var cw = cropResultDims.w;
+  var ch = cropResultDims.h;
+  var dispW = Math.round(cw * newZoom / 100);
+  var dispH = Math.round(ch * newZoom / 100);
+  paintImg.style.width = dispW + 'px';
+  paintImg.style.height = dispH + 'px';
+  paintCanvas.style.width = dispW + 'px';
+  paintCanvas.style.height = dispH + 'px';
+
+  // After resize, the same natural pixel should still be under the mouse.
+  // New display position of that natural pixel:
+  var newMouseX = natX * newZoom / 100;
+  var newMouseY = natY * newZoom / 100;
+  // We need to adjust panOffset so that newMouseX aligns with mouseX (relative to viewport)
+  // canvas display position = panOffset + canvas-wrap offset within viewport
+  // We want: (canvas-wrap left edge + newMouseX) == (mouse position in viewport)
+  // canvas-wrap left edge in viewport = rect.left - viewportRect.left (but rect already includes pan)
+  // Simpler: the shift needed = (newMouseX - mouseX) in display px
+  var shiftX = newMouseX - mouseX;
+  var shiftY = newMouseY - mouseY;
+  panOffsetX -= shiftX;
+  panOffsetY -= shiftY;
+  paintCanvasWrap.style.transform = 'translate(' + panOffsetX + 'px, ' + panOffsetY + 'px)';
+
+  renderPaintCanvas();
 }, { passive: false });
 
 // Track space key for pan mode — use capture to beat browser's default scroll
