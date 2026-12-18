@@ -248,18 +248,9 @@ function HTML() {
   #drop input { display: none; }
 
   #editor { display: none; }
-  #editor.active { display: block; }
+  #editor.active { display: flex; flex-direction: column; height: calc(100vh - 40px); }
 
-  #stage-wrap { overflow: auto; max-height: 75vh; border: 1px solid #333; border-radius: 4px; background: #000; margin: 12px 0; }
-  #stage { position: relative; display: inline-block; line-height: 0; transform-origin: top left; }
-  #img { display: block; }
-  #dim { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.55); pointer-events: none; }
-  #box { position: absolute; border: 2px solid #0cf; cursor: grab; box-sizing: border-box; background: rgba(0,200,255,0.03); z-index: 2; }
-  #box:active { cursor: grabbing; }
-  #box .crosshair { position: absolute; top: 50%; left: 50%; width: 20px; height: 20px; margin: -10px 0 0 -10px; border: 1px solid rgba(0,200,255,0.4); }
-  #box .ruler-h, #box .ruler-v { position: absolute; color: rgba(0,200,255,0.3); font-size: 10px; font-family: monospace; }
-
-  .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+  .toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 8px 0; flex-shrink: 0; }
   .info { font-size: 0.78rem; color: #888; font-family: monospace; flex: 1; }
   .info b { color: #0cf; }
   .lbl { font-size: 0.78rem; color: #888; }
@@ -269,18 +260,54 @@ function HTML() {
   .btn-go:disabled { background: #333; color: #555; cursor: not-allowed; }
   .btn-no { background: #333; color: #aaa; }
   .btn-no:hover { background: #444; }
-  .hint { font-size: 0.72rem; color: #555; margin-top: 4px; }
+  .hint { font-size: 0.72rem; color: #555; }
+  .status { font-size: 0.78rem; color: #888; }
+  .status.err { color: #e55; }
+  .status.ok { color: #5e5; }
 
-  #zoom { width: 80px; }
+  /* Viewport: fills remaining space, crop box fixed in center */
+  #viewport {
+    flex: 1; position: relative; overflow: hidden; background: #000;
+    border: 1px solid #333; border-radius: 4px; margin: 8px 0;
+    cursor: grab;
+  }
+  #viewport.dragging { cursor: grabbing; }
+
+  /* Image layer: positioned absolutely, we move it around */
+  #img-layer {
+    position: absolute; transform-origin: 0 0;
+    will-change: transform;
+  }
+  #img-layer img { display: block; }
+
+  /* Dark overlay with a hole punched out for the crop box */
+  #overlay {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 10;
+  }
+
+  /* Fixed crop box in center of viewport */
+  #cropbox {
+    position: absolute; top: 50%; left: 50%;
+    border: 2px solid #0cf; box-sizing: border-box;
+    background: transparent; z-index: 15;
+    pointer-events: none;
+    transform: translate(-50%, -50%);
+  }
+  #cropbox .crosshair {
+    position: absolute; top: 50%; left: 50%; width: 20px; height: 20px;
+    margin: -10px 0 0 -10px; border: 1px solid rgba(0,200,255,0.4);
+  }
+  #cropbox .label {
+    position: absolute; bottom: -20px; left: 0; color: #0cf; font-size: 0.7rem;
+    font-family: monospace; white-space: nowrap;
+  }
+
   #result { display: none; margin-top: 16px; }
   #result.active { display: block; }
   #result img { max-width: 100%; max-height: 500px; border: 1px solid #333; border-radius: 4px; }
   .rmeta { font-size: 0.78rem; color: #888; margin: 8px 0; font-family: monospace; }
   .rmeta b { color: #0cf; }
-
-  .status { font-size: 0.78rem; color: #888; margin: 8px 0; }
-  .status.err { color: #e55; }
-  .status.ok { color: #5e5; }
 
   #queue { margin-top: 24px; }
   #queue h2 { font-size: 0.85rem; color: #777; margin-bottom: 8px; }
@@ -303,7 +330,7 @@ function HTML() {
   </div>
 
   <div id="editor">
-    <div class="bar">
+    <div class="toolbar">
       <span class="lbl">Crop:</span>
       <input type="number" id="cw" value="3000" min="50" style="width:70px">
       <span class="lbl">×</span>
@@ -314,25 +341,30 @@ function HTML() {
       <span id="zoomval" class="lbl">15%</span>
       <span class="info" id="posinfo"></span>
     </div>
-    <div id="stage-wrap">
-      <div id="stage">
+
+    <div id="viewport">
+      <div id="img-layer">
         <img id="img" alt="">
-        <div id="dim"></div>
-        <div id="box"><div class="crosshair"></div></div>
+      </div>
+      <svg id="overlay"></svg>
+      <div id="cropbox">
+        <div class="crosshair"></div>
+        <div class="label" id="boxlabel">3000×4250</div>
       </div>
     </div>
-    <div class="hint">Drag the cyan box. Arrow keys = 1px, Shift+Arrow = 10px. Zoom slider to see more detail.</div>
-    <div class="bar">
+
+    <div class="toolbar">
+      <span class="hint">Drag the image to position it behind the fixed crop box. Arrow keys = 1px, Shift+Arrow = 10px.</span>
       <button class="btn btn-no" onclick="cancel()">Cancel</button>
       <button class="btn btn-go" id="cropBtn" onclick="doCrop()">Crop &amp; Save</button>
+      <span class="status" id="status"></span>
     </div>
-    <div class="status" id="status"></div>
   </div>
 
   <div id="result">
     <img id="rimg" alt="">
     <div class="rmeta" id="rmeta"></div>
-    <div class="bar">
+    <div class="toolbar">
       <button class="btn btn-no" onclick="nextImage()">Next Image</button>
       <button class="btn btn-go" onclick="dl()">Download</button>
     </div>
@@ -341,7 +373,7 @@ function HTML() {
   <div id="queue" style="display:none">
     <h2>Cropped (<span id="qcount">0</span>)</h2>
     <div id="qlist"></div>
-    <div class="bar">
+    <div class="toolbar">
       <button class="btn btn-go" onclick="dlAll()">Download All</button>
       <button class="btn btn-no" onclick="clearQ()">Clear</button>
     </div>
@@ -351,18 +383,26 @@ function HTML() {
 <script>
 var CROP_W = 3000, CROP_H = 4250;
 var imgEl = document.getElementById('img');
-var boxEl = document.getElementById('box');
-var stage = document.getElementById('stage');
+var imgLayer = document.getElementById('img-layer');
+var viewport = document.getElementById('viewport');
 var editor = document.getElementById('editor');
 var resultDiv = document.getElementById('result');
 var posinfo = document.getElementById('posinfo');
 var statusEl = document.getElementById('status');
 var cropBtn = document.getElementById('cropBtn');
+var cropbox = document.getElementById('cropbox');
+var overlay = document.getElementById('overlay');
+var boxLabel = document.getElementById('boxlabel');
 
 var natW = 0, natH = 0;
 var zoomPct = 15;
 var dispW = 0, dispH = 0;
-var boxNatX = 0, boxNatY = 0;
+
+// Image offset in natural pixels — this is what the crop reads
+var imgOffsetX = 0, imgOffsetY = 0;
+
+// Display offset (pixels the img-layer is translated)
+var imgDispX = 0, imgDispY = 0;
 
 var fileBlob = null;
 var cropBlob = null;
@@ -392,10 +432,8 @@ function loadFile(file) {
     natW = imgEl.naturalWidth;
     natH = imgEl.naturalHeight;
     applyZoom();
-    boxNatX = Math.round((natW - CROP_W) / 2);
-    boxNatY = Math.round((natH - CROP_H) / 2);
-    if (boxNatX < 0) boxNatX = 0;
-    if (boxNatY < 0) boxNatY = 0;
+    // Center: crop box is in center of viewport, so position image so its center aligns
+    centerImage();
     showEditor();
   };
   imgEl.onerror = function() { statusEl.className = 'status err'; statusEl.textContent = 'Failed to load image'; };
@@ -408,7 +446,8 @@ function showEditor() {
   document.getElementById('drop').classList.add('hidden');
   statusEl.textContent = '';
   statusEl.className = 'status';
-  positionBox();
+  layoutCropBox();
+  positionImage();
   updateInfo();
 }
 
@@ -420,62 +459,120 @@ function applyZoom() {
   dispH = Math.round(natH * zoomPct / 100);
   imgEl.style.width = dispW + 'px';
   imgEl.style.height = dispH + 'px';
-  if (editor.classList.contains('active')) positionBox();
+  if (editor.classList.contains('active')) {
+    clampImage();
+    positionImage();
+    layoutCropBox();
+    updateInfo();
+  }
 }
 
 document.getElementById('zoom').addEventListener('input', applyZoom);
 
-// ---- Box positioning ----
-function natToDisp(n) { return n * zoomPct / 100; }
-function dispToNat(d) { return d * 100 / zoomPct; }
-
-function positionBox() {
-  var dx = Math.round(natToDisp(boxNatX));
-  var dy = Math.round(natToDisp(boxNatY));
-  var dw = Math.round(natToDisp(CROP_W));
-  var dh = Math.round(natToDisp(CROP_H));
-  boxEl.style.left = dx + 'px';
-  boxEl.style.top = dy + 'px';
-  boxEl.style.width = dw + 'px';
-  boxEl.style.height = dh + 'px';
-
-  var dimEl = document.getElementById('dim');
-  var top = dy;
-  var right = dispW - (dx + dw);
-  var bottom = dispH - (dy + dh);
-  var left = dx;
-  dimEl.style.clipPath = 'inset(' + top + 'px ' + Math.max(0, right) + 'px ' + Math.max(0, bottom) + 'px ' + Math.max(0, left) + 'px)';
+// ---- Crop box: fixed size in display pixels, centered in viewport ----
+function layoutCropBox() {
+  var cw = Math.round(CROP_W * zoomPct / 100);
+  var ch = Math.round(CROP_H * zoomPct / 100);
+  cropbox.style.width = cw + 'px';
+  cropbox.style.height = ch + 'px';
+  boxLabel.textContent = CROP_W + '×' + CROP_H;
+  drawOverlay();
 }
 
-function clampBox() {
-  var maxX = CROP_W <= natW ? natW - CROP_W : 0;
-  var maxY = CROP_H <= natH ? natH - CROP_H : 0;
-  if (boxNatX < 0) boxNatX = 0;
-  if (boxNatX > maxX) boxNatX = maxX;
-  if (boxNatY < 0) boxNatY = 0;
-  if (boxNatY > maxY) boxNatY = maxY;
+// ---- Overlay: dark mask with hole for crop box ----
+function drawOverlay() {
+  var vpW = viewport.clientWidth;
+  var vpH = viewport.clientHeight;
+  var cw = cropbox.offsetWidth;
+  var ch = cropbox.offsetHeight;
+  // Crop box is centered
+  var bx = Math.round((vpW - cw) / 2);
+  var by = Math.round((vpH - ch) / 2);
+
+  overlay.setAttribute('width', vpW);
+  overlay.setAttribute('height', vpH);
+  overlay.style.width = vpW + 'px';
+  overlay.style.height = vpH + 'px';
+
+  // Four rects around the crop box
+  overlay.innerHTML =
+    '<rect x="0" y="0" width="' + vpW + '" height="' + by + '" fill="rgba(0,0,0,0.6)" />' +
+    '<rect x="0" y="' + by + '" width="' + bx + '" height="' + ch + '" fill="rgba(0,0,0,0.6)" />' +
+    '<rect x="' + (bx + cw) + '" y="' + by + '" width="' + (vpW - bx - cw) + '" height="' + ch + '" fill="rgba(0,0,0,0.6)" />' +
+    '<rect x="0" y="' + (by + ch) + '" width="' + vpW + '" height="' + (vpH - by - ch) + '" fill="rgba(0,0,0,0.6)" />';
+}
+
+// ---- Image positioning ----
+// imgOffsetX/Y = natural-pixel offset of the image relative to the crop box top-left
+// The crop box is centered in the viewport.
+// imgDispX/Y = CSS translate of the img-layer so that the correct part of the image is under the crop box.
+
+function centerImage() {
+  // Center the image so the middle of the image is under the middle of the crop box
+  imgOffsetX = Math.round((natW - CROP_W) / 2);
+  imgOffsetY = Math.round((natH - CROP_H) / 2);
+  if (imgOffsetX < 0) imgOffsetX = 0;
+  if (imgOffsetY < 0) imgOffsetY = 0;
+}
+
+function positionImage() {
+  // Crop box center in viewport coords
+  var vpW = viewport.clientWidth;
+  var vpH = viewport.clientHeight;
+  var cropCenterX = vpW / 2;
+  var cropCenterY = vpH / 2;
+
+  // The point on the image that should be at crop box center:
+  // image pixel (imgOffsetX + CROP_W/2, imgOffsetY + CROP_H/2) in natural coords
+  // Convert to display coords: * zoomPct/100
+  var imgCenterNatX = imgOffsetX + CROP_W / 2;
+  var imgCenterNatY = imgOffsetY + CROP_H / 2;
+  var imgCenterDispX = imgCenterNatX * zoomPct / 100;
+  var imgCenterDispY = imgCenterNatY * zoomPct / 100;
+
+  // Translate img-layer so that imgCenterDisp aligns with cropCenter
+  imgDispX = Math.round(cropCenterX - imgCenterDispX);
+  imgDispY = Math.round(cropCenterY - imgCenterDispY);
+
+  imgLayer.style.transform = 'translate(' + imgDispX + 'px, ' + imgDispY + 'px)';
+}
+
+function clampImage() {
+  // Don't let the image wander so far that the crop box is completely outside the image
+  // Allow free movement as long as some part of the image is under the crop box
+  var minX = -(CROP_W - 1);  // can offset up to CROP_W-1 before box is completely past right edge
+  var maxX = natW - 1;
+  var minY = -(CROP_H - 1);
+  var maxY = natH - 1;
+  if (imgOffsetX < minX) imgOffsetX = minX;
+  if (imgOffsetX > maxX) imgOffsetX = maxX;
+  if (imgOffsetY < minY) imgOffsetY = minY;
+  if (imgOffsetY > maxY) imgOffsetY = maxY;
 }
 
 function updateInfo() {
-  posinfo.innerHTML = 'Crop at <b>' + boxNatX + ',' + boxNatY + '</b> → output <b>' + CROP_W + '×' + CROP_H + 'px</b> | image <b>' + natW + '×' + natH + '</b>';
+  var cropX = Math.max(0, Math.min(imgOffsetX, natW - CROP_W));
+  var cropY = Math.max(0, Math.min(imgOffsetY, natH - CROP_H));
+  posinfo.innerHTML = 'Crop at <b>' + cropX + ',' + cropY + '</b> → output <b>' + CROP_W + '×' + CROP_H + 'px</b> | image <b>' + natW + '×' + natH + '</b>';
 }
 
-// ---- Drag ----
+// ---- Drag the image ----
 var dragging = false;
-var dragOX = 0, dragOY = 0;
+var dragStartX = 0, dragStartY = 0;
+var dragStartOffsetX = 0, dragStartOffsetY = 0;
 
-boxEl.addEventListener('mousedown', startDrag);
-boxEl.addEventListener('touchstart', startDrag, { passive: false });
+viewport.addEventListener('mousedown', startDrag);
+viewport.addEventListener('touchstart', startDrag, { passive: false });
 
 function startDrag(e) {
   e.preventDefault();
-  e.stopPropagation();
   dragging = true;
+  viewport.classList.add('dragging');
   var pt = getPoint(e);
-  var r = boxEl.getBoundingClientRect();
-  dragOX = pt.x - r.left;
-  dragOY = pt.y - r.top;
-  boxEl.style.cursor = 'grabbing';
+  dragStartX = pt.x;
+  dragStartY = pt.y;
+  dragStartOffsetX = imgOffsetX;
+  dragStartOffsetY = imgOffsetY;
 }
 
 document.addEventListener('mousemove', moveDrag);
@@ -485,13 +582,18 @@ function moveDrag(e) {
   if (!dragging) return;
   e.preventDefault();
   var pt = getPoint(e);
-  var sr = stage.getBoundingClientRect();
-  var newDispX = pt.x - sr.left - dragOX;
-  var newDispY = pt.y - sr.top - dragOY;
-  boxNatX = Math.round(dispToNat(newDispX));
-  boxNatY = Math.round(dispToNat(newDispY));
-  clampBox();
-  positionBox();
+  var dx = pt.x - dragStartX;  // display px moved
+  var dy = pt.y - dragStartY;
+  // Convert display delta to natural delta
+  var ndx = dx * 100 / zoomPct;
+  var ndy = dy * 100 / zoomPct;
+  // Dragging image right = image moves right = offset decreases (we see more of the left side)
+  // Wait: if we drag the image to the right, the crop box (fixed) now sees a region further LEFT on the image.
+  // So imgOffsetX decreases when we drag right.
+  imgOffsetX = Math.round(dragStartOffsetX - ndx);
+  imgOffsetY = Math.round(dragStartOffsetY - ndy);
+  clampImage();
+  positionImage();
   updateInfo();
 }
 
@@ -499,7 +601,10 @@ document.addEventListener('mouseup', endDrag);
 document.addEventListener('touchend', endDrag);
 
 function endDrag() {
-  if (dragging) { dragging = false; boxEl.style.cursor = 'grab'; }
+  if (dragging) {
+    dragging = false;
+    viewport.classList.remove('dragging');
+  }
 }
 
 function getPoint(e) {
@@ -513,14 +618,14 @@ document.addEventListener('keydown', function(e) {
   if (e.target.tagName === 'INPUT') return;
   var step = e.shiftKey ? 10 : 1;
   var moved = false;
-  if (e.key === 'ArrowLeft') { boxNatX -= step; moved = true; }
-  else if (e.key === 'ArrowRight') { boxNatX += step; moved = true; }
-  else if (e.key === 'ArrowUp') { boxNatY -= step; moved = true; }
-  else if (e.key === 'ArrowDown') { boxNatY += step; moved = true; }
+  if (e.key === 'ArrowLeft') { imgOffsetX -= step; moved = true; }
+  else if (e.key === 'ArrowRight') { imgOffsetX += step; moved = true; }
+  else if (e.key === 'ArrowUp') { imgOffsetY -= step; moved = true; }
+  else if (e.key === 'ArrowDown') { imgOffsetY += step; moved = true; }
   if (moved) {
     e.preventDefault();
-    clampBox();
-    positionBox();
+    clampImage();
+    positionImage();
     updateInfo();
   }
 });
@@ -532,12 +637,10 @@ function applySize() {
   if (!w || !h || w < 50 || h < 50) return;
   CROP_W = w;
   CROP_H = h;
-  boxNatX = Math.round((natW - CROP_W) / 2);
-  boxNatY = Math.round((natH - CROP_H) / 2);
-  if (boxNatX < 0) boxNatX = 0;
-  if (boxNatY < 0) boxNatY = 0;
-  clampBox();
-  positionBox();
+  centerImage();
+  clampImage();
+  layoutCropBox();
+  positionImage();
   updateInfo();
 }
 
@@ -548,9 +651,12 @@ async function doCrop() {
   statusEl.textContent = 'Cropping on server...';
 
   try {
+    var cropX = Math.max(0, Math.min(imgOffsetX, natW - CROP_W));
+    var cropY = Math.max(0, Math.min(imgOffsetY, natH - CROP_H));
+
     var params = new URLSearchParams();
-    params.set('x', boxNatX);
-    params.set('y', boxNatY);
+    params.set('x', cropX);
+    params.set('y', cropY);
     params.set('w', CROP_W);
     params.set('h', CROP_H);
 
@@ -577,6 +683,7 @@ async function doCrop() {
       'Output: <b>' + cw + '×' + ch + 'px</b> · <b>' + (cropBlob.size / 1024).toFixed(0) + 'KB</b> · cropped from <b>' + cx + ',' + cy + '</b>';
     editor.classList.remove('active');
     resultDiv.classList.add('active');
+    document.getElementById('drop').classList.remove('hidden');
 
     var base = fileName.replace(/\\.[^.]+$/, '');
     addQ(base + '-crop' + (cropBlob.type === 'image/png' ? '.png' : cropBlob.type === 'image/webp' ? '.webp' : '.jpg'), cropBlob, url, cw, ch);
@@ -654,6 +761,14 @@ function clearQ() {
   queue = [];
   renderQ();
 }
+
+// ---- Window resize ----
+window.addEventListener('resize', function() {
+  if (editor.classList.contains('active')) {
+    drawOverlay();
+    positionImage();
+  }
+});
 </script>
 </body>
 </html>`
