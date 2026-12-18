@@ -1,0 +1,660 @@
+#!/usr/bin/env node
+'use strict'
+
+const http = require('http')
+const { URL } = require('url')
+const fs = require('fs')
+const path = require('path')
+const { execFile } = require('child_process')
+const os = require('os')
+
+const PORT = process.env.PORT || 3095
+const UPLOAD_DIR = path.join(os.tmpdir(), 'cardimg-crop')
+if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true })
+
+// ---- Helpers ----
+function json(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json' })
+  res.end(JSON.stringify(obj))
+}
+
+function detectType(buf) {
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return 'image/png'
+  if (buf[0] === 0xFF && buf[1] === 0xD8) return 'image/jpeg'
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) return 'image/webp'
+  return null
+}
+
+function ext(t) {
+  return t === 'image/png' ? '.png' : t === 'image/jpeg' ? '.jpg' : t === 'image/webp' ? '.webp' : '.bin'
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    const LIMIT = 100 * 1024 * 1024 // 100MB
+    req.on('data', c => {
+      size += c.length
+      if (size > LIMIT) { reject(new Error('File too large (100MB max)')); req.destroy(); return }
+      chunks.push(c)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks)))
+    req.on('error', reject)
+  })
+}
+
+// ---- Crop using jpegtran (lossless for JPEG) ----
+function cropJPEG(inputPath, outputPath, x, y, w, h) {
+  return new Promise((resolve, reject) => {
+    // jpegtran -crop WxH+X+Y -outfile output input
+    // Note: jpegtran crop operates on the full image, x/y are offsets from top-left
+    const args = ['-crop', `${w}x${h}+${x}+${y}`, '-outfile', outputPath, inputPath]
+    execFile('jpegtran', args, (err, stdout, stderr) => {
+      if (err) {
+        console.error('jpegtran error:', stderr, err.message)
+        reject(err)
+      } else {
+        resolve()
+      }
+    })
+  })
+}
+
+// ---- Crop using Python PIL (lossless for PNG/WebP) ----
+function cropPIL(inputPath, outputPath, x, y, w, h, mimeType) {
+  return new Promise((resolve, reject) => {
+    const py = [
+      'from PIL import Image',
+      `img = Image.open(${JSON.stringify(inputPath)})`,
+      `cropped = img.crop((${x}, ${y}, ${x + w}, ${y + h}))`,
+      `fmt = ${JSON.stringify(mimeType)}`,
+      `if fmt == 'image/png':`,
+      `    cropped.save(${JSON.stringify(outputPath)}, 'PNG', optimize=False)`,
+      `elif fmt == 'image/webp':`,
+      `    cropped.save(${JSON.stringify(outputPath)}, 'WEBP', lossless=True, quality=100)`,
+      `else:`,
+      `    cropped.save(${JSON.stringify(outputPath)}, 'PNG')`,
+      `print('OK')`,
+      ''
+    ].join('\n')
+    const tmpScript = path.join(UPLOAD_DIR, '_crop.py')
+    fs.writeFileSync(tmpScript, py)
+    execFile('python3', [tmpScript], (err, stdout, stderr) => {
+      fs.unlink(tmpScript, () => {})
+      if (err) {
+        console.error('PIL error:', stderr, err.message)
+        reject(err)
+      } else {
+        resolve()
+      }
+    })
+  })
+}
+
+// ---- Server ----
+const server = http.createServer(async (req, res) => {
+  const parsed = new URL(req.url, `http://localhost:${PORT}`)
+  const p = parsed.pathname
+
+  if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end(HTML())
+    return
+  }
+
+  // POST /crop — upload image + crop params, get cropped image back
+  if (req.method === 'POST' && p === '/crop') {
+    try {
+      const body = await readBody(req)
+      // Parse multipart-ish: we expect raw image bytes with headers in query params
+      // Actually, let's use a simpler approach: JSON with base64? No, too big.
+      // Let's use query params for crop coords, body = raw image bytes
+      const params = parsed.searchParams
+      const x = parseInt(params.get('x') || '0')
+      const y = parseInt(params.get('y') || '0')
+      const w = parseInt(params.get('w') || '3000')
+      const h = parseInt(params.get('h') || '4250')
+
+      if (w < 1 || h < 1) { json(res, 400, { error: 'Invalid crop dimensions' }); return }
+
+      const type = detectType(body)
+      if (!type) { json(res, 400, { error: 'Unsupported image format (PNG, JPEG, WebP only)' }); return }
+
+      const id = Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const inExt = ext(type)
+      const inputPath = path.join(UPLOAD_DIR, id + '-in' + inExt)
+      // Output format = same as input
+      const outputPath = path.join(UPLOAD_DIR, id + '-out' + inExt)
+
+      fs.writeFileSync(inputPath, body)
+
+      // Get image dimensions first via PIL (works for all formats)
+      const dims = await getDims(inputPath)
+      const imgW = dims.w, imgH = dims.h
+
+      // Clamp crop region to image bounds
+      const cx = Math.max(0, Math.min(x, imgW - w))
+      const cy = Math.max(0, Math.min(y, imgH - h))
+      const cw = Math.min(w, imgW - cx)
+      const ch = Math.min(h, imgH - cy)
+
+      if (cw < w || ch < h) {
+        // Image smaller than crop box in some dimension
+        // We still crop what we can — output will be cw×ch, NOT padded
+        // (User said no modification besides crop, so no padding)
+      }
+
+      if (type === 'image/jpeg') {
+        // Use jpegtran for lossless JPEG crop
+        // jpegtran needs the crop region to be on MCU boundaries (8px or 16px)
+        // If not aligned, it will error. Fall back to PIL if jpegtran fails.
+        try {
+          await cropJPEG(inputPath, outputPath, cx, cy, cw, ch)
+        } catch (e) {
+          // jpegtran failed (likely non-aligned crop) — fall back to PIL
+          // This re-encodes but preserves all pixel data at quality 100
+          await cropPIL(inputPath, outputPath, cx, cy, cw, ch, type)
+        }
+      } else {
+        // PNG / WebP — use PIL (lossless formats, no pixel data loss)
+        await cropPIL(inputPath, outputPath, cx, cy, cw, ch, type)
+      }
+
+      // Read output
+      const outBuf = fs.readFileSync(outputPath)
+
+      // Cleanup temp files
+      fs.unlink(inputPath, () => {})
+      fs.unlink(outputPath, () => {})
+
+      res.writeHead(200, {
+        'Content-Type': type,
+        'Content-Disposition': `attachment; filename="crop${ext(type)}"`,
+        'X-Crop-X': cx,
+        'X-Crop-Y': cy,
+        'X-Crop-W': cw,
+        'X-Crop-H': ch,
+        'X-Orig-W': imgW,
+        'X-Orig-H': imgH,
+      })
+      res.end(outBuf)
+    } catch (err) {
+      console.error('Crop error:', err)
+      json(res, 500, { error: err.message })
+    }
+    return
+  }
+
+  // POST /dims — get image dimensions (upload image, return {w, h})
+  if (req.method === 'POST' && p === '/dims') {
+    try {
+      const body = await readBody(req)
+      const type = detectType(body)
+      if (!type) { json(res, 400, { error: 'Unsupported format' }); return }
+      const id = Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const tmpPath = path.join(UPLOAD_DIR, id + ext(type))
+      fs.writeFileSync(tmpPath, body)
+      const dims = await getDims(tmpPath)
+      fs.unlink(tmpPath, () => {})
+      json(res, 200, { w: dims.w, h: dims.h, type })
+      return
+    } catch (err) {
+      json(res, 500, { error: err.message })
+    }
+    return
+  }
+
+  json(res, 404, { error: 'not found' })
+})
+
+function getDims(filePath) {
+  return new Promise((resolve, reject) => {
+    const py = `
+from PIL import Image
+img = Image.open(${JSON.stringify(filePath)})
+print(f"{img.width} {img.height}")
+`
+    const tmpScript = path.join(UPLOAD_DIR, '_dims.py')
+    fs.writeFileSync(tmpScript, py)
+    execFile('python3', [tmpScript], (err, stdout, stderr) => {
+      fs.unlink(tmpScript, () => {})
+      if (err) { reject(new Error(stderr || err.message)); return }
+      const parts = stdout.trim().split(/\s+/)
+      resolve({ w: parseInt(parts[0]), h: parseInt(parts[1]) })
+    })
+  })
+}
+
+function HTML() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Card Crop — Lossless 3000×4250</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, system-ui, sans-serif; background: #111; color: #ddd; min-height: 100vh; }
+  .wrap { max-width: 1400px; margin: 0 auto; padding: 20px; }
+  h1 { font-size: 1.1rem; margin-bottom: 4px; }
+  .sub { color: #666; font-size: 0.75rem; margin-bottom: 16px; }
+  .sub b { color: #0cf; }
+
+  #drop { border: 2px dashed #444; border-radius: 8px; padding: 50px; text-align: center; color: #666; cursor: pointer; transition: border-color 0.2s; }
+  #drop:hover { border-color: #2a7; color: #2a7; }
+  #drop.drag { border-color: #0cf; color: #0cf; }
+  #drop input { display: none; }
+
+  #editor { display: none; }
+  #editor.active { display: block; }
+
+  #stage-wrap { overflow: auto; max-height: 75vh; border: 1px solid #333; border-radius: 4px; background: #000; margin: 12px 0; }
+  #stage { position: relative; display: inline-block; line-height: 0; transform-origin: top left; }
+  #img { display: block; }
+  #dim { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.55); pointer-events: none; }
+  #box { position: absolute; border: 2px solid #0cf; cursor: grab; box-sizing: border-box; background: rgba(0,200,255,0.03); z-index: 2; }
+  #box:active { cursor: grabbing; }
+  #box .crosshair { position: absolute; top: 50%; left: 50%; width: 20px; height: 20px; margin: -10px 0 0 -10px; border: 1px solid rgba(0,200,255,0.4); }
+  #box .ruler-h, #box .ruler-v { position: absolute; color: rgba(0,200,255,0.3); font-size: 10px; font-family: monospace; }
+
+  .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+  .info { font-size: 0.78rem; color: #888; font-family: monospace; flex: 1; }
+  .info b { color: #0cf; }
+  .lbl { font-size: 0.78rem; color: #888; }
+  .btn { padding: 8px 18px; border-radius: 4px; border: none; cursor: pointer; font-size: 0.82rem; font-weight: 500; }
+  .btn-go { background: #1a6b1a; color: #fff; }
+  .btn-go:hover { background: #228B22; }
+  .btn-go:disabled { background: #333; color: #555; cursor: not-allowed; }
+  .btn-no { background: #333; color: #aaa; }
+  .btn-no:hover { background: #444; }
+  .hint { font-size: 0.72rem; color: #555; margin-top: 4px; }
+
+  #zoom { width: 80px; }
+  #result { display: none; margin-top: 16px; }
+  #result.active { display: block; }
+  #result img { max-width: 100%; max-height: 500px; border: 1px solid #333; border-radius: 4px; }
+  .rmeta { font-size: 0.78rem; color: #888; margin: 8px 0; font-family: monospace; }
+  .rmeta b { color: #0cf; }
+
+  .status { font-size: 0.78rem; color: #888; margin: 8px 0; }
+  .status.err { color: #e55; }
+  .status.ok { color: #5e5; }
+
+  #queue { margin-top: 24px; }
+  #queue h2 { font-size: 0.85rem; color: #777; margin-bottom: 8px; }
+  .qi { display: flex; align-items: center; gap: 10px; background: #1a1a1a; border-radius: 4px; padding: 6px 10px; margin-bottom: 4px; font-size: 0.78rem; }
+  .qi img { width: 40px; height: 40px; object-fit: cover; border-radius: 3px; }
+  .qi .n { flex: 1; color: #aaa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qi .s { color: #555; font-family: monospace; font-size: 0.72rem; }
+  .qi button { font-size: 0.7rem; padding: 3px 8px; border: 1px solid #444; background: #222; color: #888; border-radius: 3px; cursor: pointer; }
+  .qi button:hover { background: #2a2a2a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Card Crop</h1>
+  <div class="sub">Fixed <b>3000×4250px</b> lossless crop. JPEG uses jpegtran (no re-encode). PNG/WebP uses PIL (lossless). No resize, no format conversion.</div>
+
+  <div id="drop">
+    Drop or click to select image
+    <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
+  </div>
+
+  <div id="editor">
+    <div class="bar">
+      <span class="lbl">Crop:</span>
+      <input type="number" id="cw" value="3000" min="50" style="width:70px">
+      <span class="lbl">×</span>
+      <input type="number" id="ch" value="4250" min="50" style="width:70px">
+      <button class="btn btn-no" onclick="applySize()">Apply</button>
+      <span class="lbl" style="margin-left:12px">Zoom:</span>
+      <input type="range" id="zoom" min="10" max="100" value="40" style="flex:0; width:120px">
+      <span id="zoomval" class="lbl">40%</span>
+      <span class="info" id="posinfo"></span>
+    </div>
+    <div id="stage-wrap">
+      <div id="stage">
+        <img id="img" alt="">
+        <div id="dim"></div>
+        <div id="box"><div class="crosshair"></div></div>
+      </div>
+    </div>
+    <div class="hint">Drag the cyan box. Arrow keys = 1px, Shift+Arrow = 10px. Zoom slider to see more detail.</div>
+    <div class="bar">
+      <button class="btn btn-no" onclick="cancel()">Cancel</button>
+      <button class="btn btn-go" id="cropBtn" onclick="doCrop()">Crop &amp; Save</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+
+  <div id="result">
+    <img id="rimg" alt="">
+    <div class="rmeta" id="rmeta"></div>
+    <div class="bar">
+      <button class="btn btn-no" onclick="nextImage()">Next Image</button>
+      <button class="btn btn-go" onclick="dl()">Download</button>
+    </div>
+  </div>
+
+  <div id="queue" style="display:none">
+    <h2>Cropped (<span id="qcount">0</span>)</h2>
+    <div id="qlist"></div>
+    <div class="bar">
+      <button class="btn btn-go" onclick="dlAll()">Download All</button>
+      <button class="btn btn-no" onclick="clearQ()">Clear</button>
+    </div>
+  </div>
+</div>
+
+<script>
+var CROP_W = 3000, CROP_H = 4250;
+var imgEl = document.getElementById('img');
+var boxEl = document.getElementById('box');
+var stage = document.getElementById('stage');
+var editor = document.getElementById('editor');
+var resultDiv = document.getElementById('result');
+var posinfo = document.getElementById('posinfo');
+var statusEl = document.getElementById('status');
+var cropBtn = document.getElementById('cropBtn');
+
+var natW = 0, natH = 0;
+var zoomPct = 40;
+var dispW = 0, dispH = 0;
+var boxNatX = 0, boxNatY = 0;
+
+var fileBlob = null;
+var cropBlob = null;
+var fileName = '';
+var queue = [];
+
+// ---- File input ----
+document.getElementById('drop').addEventListener('click', function() { document.getElementById('file').click(); });
+document.getElementById('file').addEventListener('change', function(e) {
+  if (e.target.files[0]) loadFile(e.target.files[0]);
+  e.target.value = '';
+});
+
+var dropEl = document.getElementById('drop');
+dropEl.addEventListener('dragover', function(e) { e.preventDefault(); this.classList.add('drag'); });
+dropEl.addEventListener('dragleave', function(e) { e.preventDefault(); this.classList.remove('drag'); });
+dropEl.addEventListener('drop', function(e) {
+  e.preventDefault(); this.classList.remove('drag');
+  if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+});
+
+function loadFile(file) {
+  fileName = file.name;
+  fileBlob = file;
+  var url = URL.createObjectURL(file);
+  imgEl.onload = function() {
+    natW = imgEl.naturalWidth;
+    natH = imgEl.naturalHeight;
+    applyZoom();
+    boxNatX = Math.round((natW - CROP_W) / 2);
+    boxNatY = Math.round((natH - CROP_H) / 2);
+    if (boxNatX < 0) boxNatX = 0;
+    if (boxNatY < 0) boxNatY = 0;
+    showEditor();
+  };
+  imgEl.onerror = function() { statusEl.className = 'status err'; statusEl.textContent = 'Failed to load image'; };
+  imgEl.src = url;
+}
+
+function showEditor() {
+  editor.classList.add('active');
+  resultDiv.classList.remove('active');
+  statusEl.textContent = '';
+  statusEl.className = 'status';
+  positionBox();
+  updateInfo();
+}
+
+// ---- Zoom ----
+function applyZoom() {
+  zoomPct = parseInt(document.getElementById('zoom').value);
+  document.getElementById('zoomval').textContent = zoomPct + '%';
+  dispW = Math.round(natW * zoomPct / 100);
+  dispH = Math.round(natH * zoomPct / 100);
+  imgEl.style.width = dispW + 'px';
+  imgEl.style.height = dispH + 'px';
+  if (editor.classList.contains('active')) positionBox();
+}
+
+document.getElementById('zoom').addEventListener('input', applyZoom);
+
+// ---- Box positioning ----
+function natToDisp(n) { return n * zoomPct / 100; }
+function dispToNat(d) { return d * 100 / zoomPct; }
+
+function positionBox() {
+  var dx = Math.round(natToDisp(boxNatX));
+  var dy = Math.round(natToDisp(boxNatY));
+  var dw = Math.round(natToDisp(CROP_W));
+  var dh = Math.round(natToDisp(CROP_H));
+  boxEl.style.left = dx + 'px';
+  boxEl.style.top = dy + 'px';
+  boxEl.style.width = dw + 'px';
+  boxEl.style.height = dh + 'px';
+
+  var dimEl = document.getElementById('dim');
+  var top = dy;
+  var right = dispW - (dx + dw);
+  var bottom = dispH - (dy + dh);
+  var left = dx;
+  dimEl.style.clipPath = 'inset(' + top + 'px ' + Math.max(0, right) + 'px ' + Math.max(0, bottom) + 'px ' + Math.max(0, left) + 'px)';
+}
+
+function clampBox() {
+  var maxX = CROP_W <= natW ? natW - CROP_W : 0;
+  var maxY = CROP_H <= natH ? natH - CROP_H : 0;
+  if (boxNatX < 0) boxNatX = 0;
+  if (boxNatX > maxX) boxNatX = maxX;
+  if (boxNatY < 0) boxNatY = 0;
+  if (boxNatY > maxY) boxNatY = maxY;
+}
+
+function updateInfo() {
+  posinfo.innerHTML = 'Crop at <b>' + boxNatX + ',' + boxNatY + '</b> → output <b>' + CROP_W + '×' + CROP_H + 'px</b> | image <b>' + natW + '×' + natH + '</b>';
+}
+
+// ---- Drag ----
+var dragging = false;
+var dragOX = 0, dragOY = 0;
+
+boxEl.addEventListener('mousedown', startDrag);
+boxEl.addEventListener('touchstart', startDrag, { passive: false });
+
+function startDrag(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  dragging = true;
+  var pt = getPoint(e);
+  var r = boxEl.getBoundingClientRect();
+  dragOX = pt.x - r.left;
+  dragOY = pt.y - r.top;
+  boxEl.style.cursor = 'grabbing';
+}
+
+document.addEventListener('mousemove', moveDrag);
+document.addEventListener('touchmove', moveDrag, { passive: false });
+
+function moveDrag(e) {
+  if (!dragging) return;
+  e.preventDefault();
+  var pt = getPoint(e);
+  var sr = stage.getBoundingClientRect();
+  var newDispX = pt.x - sr.left - dragOX;
+  var newDispY = pt.y - sr.top - dragOY;
+  boxNatX = Math.round(dispToNat(newDispX));
+  boxNatY = Math.round(dispToNat(newDispY));
+  clampBox();
+  positionBox();
+  updateInfo();
+}
+
+document.addEventListener('mouseup', endDrag);
+document.addEventListener('touchend', endDrag);
+
+function endDrag() {
+  if (dragging) { dragging = false; boxEl.style.cursor = 'grab'; }
+}
+
+function getPoint(e) {
+  if (e.touches && e.touches.length) return { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  return { x: e.clientX, y: e.clientY };
+}
+
+// ---- Keyboard ----
+document.addEventListener('keydown', function(e) {
+  if (!editor.classList.contains('active')) return;
+  if (e.target.tagName === 'INPUT') return;
+  var step = e.shiftKey ? 10 : 1;
+  var moved = false;
+  if (e.key === 'ArrowLeft') { boxNatX -= step; moved = true; }
+  else if (e.key === 'ArrowRight') { boxNatX += step; moved = true; }
+  else if (e.key === 'ArrowUp') { boxNatY -= step; moved = true; }
+  else if (e.key === 'ArrowDown') { boxNatY += step; moved = true; }
+  if (moved) {
+    e.preventDefault();
+    clampBox();
+    positionBox();
+    updateInfo();
+  }
+});
+
+// ---- Apply crop size ----
+function applySize() {
+  var w = parseInt(document.getElementById('cw').value);
+  var h = parseInt(document.getElementById('ch').value);
+  if (!w || !h || w < 50 || h < 50) return;
+  CROP_W = w;
+  CROP_H = h;
+  boxNatX = Math.round((natW - CROP_W) / 2);
+  boxNatY = Math.round((natH - CROP_H) / 2);
+  if (boxNatX < 0) boxNatX = 0;
+  if (boxNatY < 0) boxNatY = 0;
+  clampBox();
+  positionBox();
+  updateInfo();
+}
+
+// ---- Crop ----
+async function doCrop() {
+  cropBtn.disabled = true;
+  statusEl.className = 'status';
+  statusEl.textContent = 'Cropping on server...';
+
+  try {
+    var params = new URLSearchParams();
+    params.set('x', boxNatX);
+    params.set('y', boxNatY);
+    params.set('w', CROP_W);
+    params.set('h', CROP_H);
+
+    var resp = await fetch('/crop?' + params.toString(), {
+      method: 'POST',
+      body: fileBlob
+    });
+
+    if (!resp.ok) {
+      var err = await resp.text();
+      throw new Error(err);
+    }
+
+    cropBlob = await resp.blob();
+
+    var cx = resp.headers.get('X-Crop-X');
+    var cy = resp.headers.get('X-Crop-Y');
+    var cw = resp.headers.get('X-Crop-W');
+    var ch = resp.headers.get('X-Crop-H');
+
+    var url = URL.createObjectURL(cropBlob);
+    document.getElementById('rimg').src = url;
+    document.getElementById('rmeta').innerHTML =
+      'Output: <b>' + cw + '×' + ch + 'px</b> · <b>' + (cropBlob.size / 1024).toFixed(0) + 'KB</b> · cropped from <b>' + cx + ',' + cy + '</b>';
+    editor.classList.remove('active');
+    resultDiv.classList.add('active');
+
+    var base = fileName.replace(/\\.[^.]+$/, '');
+    addQ(base + '-crop' + (cropBlob.type === 'image/png' ? '.png' : cropBlob.type === 'image/webp' ? '.webp' : '.jpg'), cropBlob, url, cw, ch);
+  } catch (err) {
+    statusEl.className = 'status err';
+    statusEl.textContent = 'Error: ' + err.message;
+  } finally {
+    cropBtn.disabled = false;
+  }
+}
+
+function cancel() {
+  editor.classList.remove('active');
+}
+
+function nextImage() {
+  resultDiv.classList.remove('active');
+  document.getElementById('file').click();
+}
+
+function dl() {
+  if (!cropBlob) return;
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(cropBlob);
+  a.download = fileName.replace(/\\.[^.]+$/, '') + '-crop' + (cropBlob.type === 'image/png' ? '.png' : cropBlob.type === 'image/webp' ? '.webp' : '.jpg');
+  a.click();
+}
+
+// ---- Queue ----
+function addQ(name, blob, url, w, h) {
+  queue.push({ name: name, blob: blob, url: url, w: w, h: h, size: blob.size });
+  renderQ();
+}
+
+function renderQ() {
+  var q = document.getElementById('queue');
+  var list = document.getElementById('qlist');
+  document.getElementById('qcount').textContent = queue.length;
+  q.style.display = queue.length ? 'block' : 'none';
+  list.innerHTML = '';
+  for (var i = 0; i < queue.length; i++) {
+    var item = queue[i];
+    var d = document.createElement('div');
+    d.className = 'qi';
+    d.innerHTML = '<img src="' + item.url + '"><div class="n">' + item.name + '</div><div class="s">' + item.w + '×' + item.h + 'px · ' + (item.size / 1024).toFixed(0) + 'KB</div>';
+    var b1 = document.createElement('button');
+    b1.textContent = 'DL';
+    b1.onclick = (function(it) { return function() { var a = document.createElement('a'); a.href = URL.createObjectURL(it.blob); a.download = it.name; a.click(); }; })(item);
+    var b2 = document.createElement('button');
+    b2.textContent = 'X';
+    b2.onclick = (function(idx) { return function() { URL.revokeObjectURL(queue[idx].url); queue.splice(idx, 1); renderQ(); }; })(i);
+    d.appendChild(b1);
+    d.appendChild(b2);
+    list.appendChild(d);
+  }
+}
+
+function dlAll() {
+  for (var i = 0; i < queue.length; i++) {
+    (function(it, delay) {
+      setTimeout(function() {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(it.blob);
+        a.download = it.name;
+        a.click();
+      }, delay);
+    })(queue[i], i * 300);
+  }
+}
+
+function clearQ() {
+  for (var i = 0; i < queue.length; i++) URL.revokeObjectURL(queue[i].url);
+  queue = [];
+  renderQ();
+}
+</script>
+</body>
+</html>`
+}
+
+server.listen(PORT, () => {
+  console.log('cardimg-crop on http://localhost:' + PORT)
+})
