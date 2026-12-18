@@ -408,9 +408,9 @@ function HTML() {
     flex: 1; position: relative; overflow: auto; background: #1a1a1a;
     display: none;
   }
-  #paint-viewport.active { display: flex; align-items: flex-start; justify-content: center; padding: 20px; }
+  #paint-viewport.active { display: block; padding: 40px; }
   #paint-canvas-wrap {
-    position: relative; line-height: 0;
+    position: relative; line-height: 0; margin: 0 auto; display: inline-block;
   }
   #paint-img {
     display: block;
@@ -930,11 +930,14 @@ function renderPaintCanvas() {
   }
 }
 
-// Convert display coords to canvas (natural) coords
+// Convert display coords to canvas (natural) coords, clamped to canvas bounds
 function displayToCanvas(clientX, clientY) {
   var rect = paintCanvas.getBoundingClientRect();
   var x = Math.round((clientX - rect.left) * paintCanvas.width / rect.width);
   var y = Math.round((clientY - rect.top) * paintCanvas.height / rect.height);
+  // Clamp to canvas so dragging past edges still works
+  x = Math.max(0, Math.min(x, paintCanvas.width - 1));
+  y = Math.max(0, Math.min(y, paintCanvas.height - 1));
   return { x: x, y: y };
 }
 
