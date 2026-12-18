@@ -1053,9 +1053,9 @@ function displayToCanvas(clientX, clientY) {
   var rect = paintCanvas.getBoundingClientRect();
   var x = Math.round((clientX - rect.left) * paintCanvas.width / rect.width);
   var y = Math.round((clientY - rect.top) * paintCanvas.height / rect.height);
-  // Clamp to canvas so dragging past edges still works
-  x = Math.max(0, Math.min(x, paintCanvas.width - 1));
-  y = Math.max(0, Math.min(y, paintCanvas.height - 1));
+  // Clamp to canvas so dragging past edges still works (allow reaching the edge)
+  x = Math.max(0, Math.min(x, paintCanvas.width));
+  y = Math.max(0, Math.min(y, paintCanvas.height));
   return { x: x, y: y };
 }
 
