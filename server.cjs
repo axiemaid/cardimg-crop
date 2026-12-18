@@ -925,24 +925,30 @@ paintViewport.addEventListener('wheel', function(e) {
   }
 }, { passive: false });
 
-// Track space key for pan mode
-document.addEventListener('keydown', function(e) {
+// Track space key for pan mode — use capture to beat browser's default scroll
+window.addEventListener('keydown', function(e) {
   if (paintControls.style.display !== 'block') return;
   if (e.target.tagName === 'INPUT') return;
-  if (e.code === 'Space' && !spaceDown) {
-    spaceDown = true;
-    paintViewport.style.cursor = 'grab';
+  if (e.code === 'Space' || e.key === ' ') {
+    if (!spaceDown) {
+      spaceDown = true;
+      paintViewport.style.cursor = 'grab';
+    }
     e.preventDefault();
+    e.stopPropagation();
+    return false;
   }
-});
+}, true); // capture phase
 
-document.addEventListener('keyup', function(e) {
-  if (e.code === 'Space') {
+window.addEventListener('keyup', function(e) {
+  if (e.code === 'Space' || e.key === ' ') {
     spaceDown = false;
     isPanning = false;
     paintViewport.style.cursor = '';
+    e.preventDefault();
+    e.stopPropagation();
   }
-});
+}, true);
 
 // Space+drag to pan (in paint mode)
 paintViewport.addEventListener('mousedown', function(e) {
