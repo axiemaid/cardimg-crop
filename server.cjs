@@ -950,17 +950,18 @@ window.addEventListener('keyup', function(e) {
   }
 }, true);
 
-// Space+drag to pan (in paint mode)
+// Space+drag to pan (in paint mode) — capture phase so it fires before canvas handler
 paintViewport.addEventListener('mousedown', function(e) {
   if (!spaceDown) return;
   e.preventDefault();
+  e.stopPropagation();
   isPanning = true;
   paintViewport.style.cursor = 'grabbing';
   panStartClientX = e.clientX;
   panStartClientY = e.clientY;
   panStartX = paintViewport.scrollLeft;
   panStartY = paintViewport.scrollTop;
-});
+}, true); // capture
 
 document.addEventListener('mousemove', function(e) {
   if (!isPanning) return;
@@ -1020,7 +1021,6 @@ paintCanvas.addEventListener('mousedown', function(e) {
   startDraw(e);
 });
 paintCanvas.addEventListener('touchstart', startDraw, { passive: false });
-
 function startDraw(e) {
   e.preventDefault();
   isDrawing = true;
