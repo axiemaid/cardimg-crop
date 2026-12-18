@@ -590,8 +590,9 @@ var drawStartX = -1, drawStartY = -1; // start of current drag in canvas coords
 var drawCurX = -1, drawCurY = -1; // current mouse position in canvas coords
 var spaceDown = false; // space held = pan mode
 var isPanning = false; // currently panning
-var panStartX = 0, panStartY = 0; // scroll position at pan start
+var panStartX = 0, panStartY = 0; // scroll/offset position at pan start
 var panStartClientX = 0, panStartClientY = 0;
+var panOffsetX = 0, panOffsetY = 0; // current pan transform offset
 
 // DOM refs
 var imgEl = document.getElementById('img');
@@ -883,7 +884,10 @@ function enterPaintMode() {
 
   // Reset paint state
   paintRects = [];
-  document.getElementById('paint-strokes').textContent = '0 strokes';
+  panOffsetX = 0;
+  panOffsetY = 0;
+  paintCanvasWrap.style.transform = '';
+  document.getElementById('paint-strokes').textContent = '0 rects';
 
   // Load cropped image into paint viewport
   var url = URL.createObjectURL(cropResultBlob);
@@ -951,6 +955,7 @@ window.addEventListener('keyup', function(e) {
 }, true);
 
 // Space+drag to pan (in paint mode) — capture phase so it fires before canvas handler
+// Uses transform on the canvas-wrap instead of scroll, so panning works even when content fits viewport
 paintViewport.addEventListener('mousedown', function(e) {
   if (!spaceDown) return;
   e.preventDefault();
@@ -959,8 +964,8 @@ paintViewport.addEventListener('mousedown', function(e) {
   paintViewport.style.cursor = 'grabbing';
   panStartClientX = e.clientX;
   panStartClientY = e.clientY;
-  panStartX = paintViewport.scrollLeft;
-  panStartY = paintViewport.scrollTop;
+  panStartX = panOffsetX;
+  panStartY = panOffsetY;
 }, true); // capture
 
 document.addEventListener('mousemove', function(e) {
@@ -968,8 +973,9 @@ document.addEventListener('mousemove', function(e) {
   e.preventDefault();
   var dx = e.clientX - panStartClientX;
   var dy = e.clientY - panStartClientY;
-  paintViewport.scrollLeft = panStartX - dx;
-  paintViewport.scrollTop = panStartY - dy;
+  panOffsetX = panStartX + dx;
+  panOffsetY = panStartY + dy;
+  paintCanvasWrap.style.transform = 'translate(' + panOffsetX + 'px, ' + panOffsetY + 'px)';
 });
 
 document.addEventListener('mouseup', function() {
