@@ -491,14 +491,6 @@ function HTML() {
     <!-- PAINT MODE controls -->
     <div id="paint-controls" style="display:none">
       <div class="section">
-        <div class="section-title">Brush Size</div>
-        <div class="field-row">
-          <input type="range" id="brush-size" min="10" max="500" value="50">
-          <span id="brushval" class="lbl">50px</span>
-        </div>
-      </div>
-
-      <div class="section">
         <div class="section-title">Zoom</div>
         <div class="field-row">
           <input type="range" id="paint-zoom" min="10" max="100" value="25">
@@ -508,8 +500,8 @@ function HTML() {
 
       <div class="section">
         <div class="section-title">Info</div>
-        <div class="info" id="paint-info">Paint over specs/dirt with solid black square. Drag to paint.</div>
-        <div class="info" id="paint-strokes">0 strokes</div>
+        <div class="info" id="paint-info">Click and drag to draw a black rectangle. Release to fill.</div>
+        <div class="info" id="paint-strokes">0 rects</div>
       </div>
 
       <div class="section">
@@ -593,9 +585,9 @@ var cropResultDims = { w: 0, h: 0, x: 0, y: 0 };
 // Paint state
 var paintRects = []; // array of [x, y, w, h] in crop-local natural pixels
 var paintZoom = 25;
-var brushSize = 50;
-var isPainting = false;
-var paintLastX = -1, paintLastY = -1;
+var isDrawing = false; // currently dragging to draw a rectangle
+var drawStartX = -1, drawStartY = -1; // start of current drag in canvas coords
+var drawCurX = -1, drawCurY = -1; // current mouse position in canvas coords
 
 // DOM refs
 var imgEl = document.getElementById('img');
@@ -919,19 +911,22 @@ function applyPaintZoom() {
 
 document.getElementById('paint-zoom').addEventListener('input', applyPaintZoom);
 
-document.getElementById('brush-size').addEventListener('input', function() {
-  brushSize = parseInt(this.value);
-  document.getElementById('brushval').textContent = brushSize + 'px';
-});
-
 function renderPaintCanvas() {
   var ctx = paintCanvas.getContext('2d');
   ctx.clearRect(0, 0, paintCanvas.width, paintCanvas.height);
-  // Draw all paint rects as solid black
+  // Draw all committed paint rects as solid black
   ctx.fillStyle = '#000000';
   for (var i = 0; i < paintRects.length; i++) {
     var r = paintRects[i];
     ctx.fillRect(r[0], r[1], r[2], r[3]);
+  }
+  // Draw current drag preview
+  if (isDrawing && drawStartX >= 0 && drawCurX >= 0) {
+    var rx = Math.min(drawStartX, drawCurX);
+    var ry = Math.min(drawStartY, drawCurY);
+    var rw = Math.abs(drawCurX - drawStartX);
+    var rh = Math.abs(drawCurY - drawStartY);
+    ctx.fillRect(rx, ry, rw, rh);
   }
 }
 
@@ -943,89 +938,66 @@ function displayToCanvas(clientX, clientY) {
   return { x: x, y: y };
 }
 
-function paintAt(x, y) {
-  // Draw a filled square centered at (x, y)
-  // Also connect to last position with a line of squares
-  var half = Math.floor(brushSize / 2);
-
-  if (paintLastX >= 0 && paintLastY >= 0) {
-    // Interpolate from last position to current
-    var dx = x - paintLastX;
-    var dy = y - paintLastY;
-    var dist = Math.sqrt(dx * dx + dy * dy);
-    var steps = Math.max(1, Math.ceil(dist / (brushSize / 4)));
-    for (var i = 0; i <= steps; i++) {
-      var t = i / steps;
-      var px = Math.round(paintLastX + dx * t);
-      var py = Math.round(paintLastY + dy * t);
-      addPaintRect(px - half, py - half, brushSize, brushSize);
-    }
-  } else {
-    addPaintRect(x - half, y - half, brushSize, brushSize);
-  }
-
-  paintLastX = x;
-  paintLastY = y;
-  renderPaintCanvas();
-  updatePaintInfo();
-}
-
-function addPaintRect(x, y, w, h) {
-  // Clamp to canvas
-  x = Math.max(0, Math.min(x, paintCanvas.width));
-  y = Math.max(0, Math.min(y, paintCanvas.height));
-  w = Math.min(w, paintCanvas.width - x);
-  h = Math.min(h, paintCanvas.height - y);
-  if (w <= 0 || h <= 0) return;
-  paintRects.push([x, y, w, h]);
-}
-
 function updatePaintInfo() {
   document.getElementById('paint-strokes').textContent = paintRects.length + ' rects';
 }
 
-// Mouse/touch painting
-paintCanvas.addEventListener('mousedown', startPaint);
-paintCanvas.addEventListener('touchstart', startPaint, { passive: false });
+// Click-drag to draw a black rectangle
+paintCanvas.addEventListener('mousedown', startDraw);
+paintCanvas.addEventListener('touchstart', startDraw, { passive: false });
 
-function startPaint(e) {
+function startDraw(e) {
   e.preventDefault();
-  isPainting = true;
-  paintLastX = -1;
-  paintLastY = -1;
+  isDrawing = true;
   var pt = getPoint(e);
   var pos = displayToCanvas(pt.x, pt.y);
-  paintAt(pos.x, pos.y);
+  drawStartX = pos.x;
+  drawStartY = pos.y;
+  drawCurX = pos.x;
+  drawCurY = pos.y;
+  renderPaintCanvas();
 }
 
-document.addEventListener('mousemove', continuePaint);
-document.addEventListener('touchmove', continuePaint, { passive: false });
+document.addEventListener('mousemove', continueDraw);
+document.addEventListener('touchmove', continueDraw, { passive: false });
 
-function continuePaint(e) {
-  if (!isPainting) return;
+function continueDraw(e) {
+  if (!isDrawing) return;
   e.preventDefault();
   var pt = getPoint(e);
   var pos = displayToCanvas(pt.x, pt.y);
-  paintAt(pos.x, pos.y);
+  drawCurX = pos.x;
+  drawCurY = pos.y;
+  renderPaintCanvas();
 }
 
-document.addEventListener('mouseup', endPaint);
-document.addEventListener('touchend', endPaint);
+document.addEventListener('mouseup', endDraw);
+document.addEventListener('touchend', endDraw);
 
-function endPaint() {
-  if (isPainting) {
-    isPainting = false;
-    paintLastX = -1;
-    paintLastY = -1;
+function endDraw() {
+  if (!isDrawing) return;
+  isDrawing = false;
+  if (drawStartX >= 0 && drawCurX >= 0) {
+    var rx = Math.min(drawStartX, drawCurX);
+    var ry = Math.min(drawStartY, drawCurY);
+    var rw = Math.abs(drawCurX - drawStartX);
+    var rh = Math.abs(drawCurY - drawStartY);
+    if (rw > 0 && rh > 0) {
+      rx = Math.max(0, Math.min(rx, paintCanvas.width));
+      ry = Math.max(0, Math.min(ry, paintCanvas.height));
+      rw = Math.min(rw, paintCanvas.width - rx);
+      rh = Math.min(rh, paintCanvas.height - ry);
+      if (rw > 0 && rh > 0) {
+        paintRects.push([rx, ry, rw, rh]);
+      }
+    }
   }
+  drawStartX = -1; drawStartY = -1; drawCurX = -1; drawCurY = -1;
+  renderPaintCanvas();
+  updatePaintInfo();
 }
 
 function undoPaint() {
-  // Remove last batch of rects that were from one stroke
-  // Simple approach: pop rects until we hit a "stroke boundary"
-  // We don't track stroke boundaries explicitly, so just pop the last rect
-  // Better: pop all rects added in the last stroke
-  // For simplicity, pop one rect at a time
   if (paintRects.length > 0) {
     paintRects.pop();
     renderPaintCanvas();
